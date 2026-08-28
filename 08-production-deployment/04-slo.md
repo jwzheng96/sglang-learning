@@ -185,9 +185,9 @@ python -m sglang.bench_serving \
 - 流量: 平均 50 QPS, 峰值 200 QPS
 
 ## SLI 定义
-- TTFT: `histogram_quantile(0.99, rate(sglang_e2e_first_token_latency_seconds_bucket[5m]))`
-- TPOT: `histogram_quantile(0.99, rate(sglang_inter_token_latency_seconds_bucket[5m]))`
-- Success: `1 - rate(sglang_num_aborted[5m]) / rate(sglang_num_requests[5m])`
+- TTFT: `histogram_quantile(0.99, rate(sglang:time_to_first_token_seconds_bucket[5m]))`
+- TPOT: `histogram_quantile(0.99, rate(sglang:inter_token_latency_seconds_bucket[5m]))`
+- Success: `1 - rate(sglang:num_aborted_requests_total[5m]) / rate(sglang:num_requests_total[5m])`
 
 ## SLO 目标 (30 天滚动)
 - TTFT p99 < 500 ms, target 99%

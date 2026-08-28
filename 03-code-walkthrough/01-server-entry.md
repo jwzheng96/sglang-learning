@@ -1,10 +1,10 @@
-# 源码精读：服务入口 launch_server → HTTP → 子进程拉起
+# 源码精读：sglang serve → run_server → HTTP → 子进程拉起
 
-> **谁该读这一篇？** 想搞清"`python -m sglang.launch_server` 这条命令背后到底拉了多少进程、绑了多少端口"的工程师。
+> **谁该读这一篇？** 想搞清"`sglang serve` 这条命令背后如何选择 backend、拉多少进程、绑多少端口"的工程师。
 > **前置阅读：** [`01-overview/02-architecture.md`](../01-overview/02-architecture.md)（三进程拓扑）。
 > **耗时：** 30 分钟
 > **学完能：**
-> 1. 从 `launch_server.py` 的 `if __name__ == "__main__"` 一路点进去，知道每个文件做了什么；
+> 1. 从 `cli/main.py`、`cli/serve.py` 一路跟到 `launch_server.run_server`，知道每个文件做了什么；
 > 2. 列出 SGLang 启动会拉的进程和它们之间的 ZMQ 端口；
 > 3. 知道哪里读 server_args、哪里建 model config、哪里启 HTTP；
 > 4. 修改启动逻辑（比如加新的 startup hook）时知道在哪里挂；
@@ -12,33 +12,37 @@
 
 ---
 
-## 1. 主入口：`launch_server.py`
+## 1. 当前入口：`sglang serve`
 
-源码：[`launch_server.py`](../sglang/python/sglang/launch_server.py)（不到 100 行，简短）。
+`pyproject.toml` 把 `sglang` console script 指向
+[`cli/main.py`](../sglang/python/sglang/cli/main.py)。`main()` 解析 `serve` 子命令后进入
+[`cli/serve.py:166`](../sglang/python/sglang/cli/serve.py)：
 
 ```python
-if __name__ == "__main__":
-    warnings.warn("'python -m sglang.launch_server' ... use 'sglang serve' instead", ...)
-
-    from sglang.srt.plugins import load_plugins
-    load_plugins()                                         # ① 加载插件
-
-    server_args = prepare_server_args(sys.argv[1:])        # ② 解析命令行
-
+def serve(args, extra_argv):
+    backend_name, argv = _extract_model_type_override(extra_argv)
+    argv, positional = _normalize_positional_model_path(argv)
+    request = ServeRequest(argv=tuple(argv), ...)
+    registry = _create_backend_registry()
+    load_plugins()
     try:
-        run_server(server_args)                            # ③ 启动
+        registered = registry.auto_detect(request)         # LLM / diffusion / 插件
+        registered.backend.run(request)
     finally:
-        kill_process_tree(os.getpid(), include_parent=False)  # ④ 退出时清子进程
+        kill_process_tree(os.getpid(), include_parent=False)
 ```
 
-四步：
+这层有四个职责：
 
-1. **加载插件**（[`srt/plugins/`](../sglang/python/sglang/srt/plugins/)）—— 第三方钩子能注入。
-2. **解析命令行** → `ServerArgs` dataclass（[`server_args.py`](../sglang/python/sglang/srt/server_args.py)）。
-3. **运行 server** → 根据 args 分派不同 server 实现。
-4. **清理**：父进程退出时强制杀掉子进程树，避免残留。
+1. 把 `sglang serve MODEL_PATH` 的位置参数正规化成 `--model-path`。
+2. 加载插件，并通过 registry 自动选择 LLM、diffusion 或外部 backend；也可用 `--model-type` 显式指定。
+3. LLM 路径在 `_run_llm` 中调用 `prepare_server_args`，再进入 `launch_server.run_server`。
+4. 命令退出时清理整个子进程树。
 
-第 4 步常被忽视：如果你 SIGKILL 父进程，子进程会变孤儿，端口被占、显存不释放。**始终用 SIGTERM 或 Ctrl-C**。
+旧的 `python -m sglang.launch_server --model-path MODEL_PATH` 仍兼容，但
+[`launch_server.py`](../sglang/python/sglang/launch_server.py) 会发出迁移警告；新部署应使用
+`sglang serve MODEL_PATH`。如果用 SIGKILL 绕过清理，子进程可能继续占用端口和显存，
+因此正常运维应发送 SIGTERM 或使用 Ctrl-C。
 
 ---
 
@@ -46,15 +50,20 @@ if __name__ == "__main__":
 
 ```python
 def run_server(server_args):
-    if server_args.encoder_only:
-        # encoder-only 模式（disagg encoder）
-        from sglang.srt.disaggregation.encode_grpc_server import serve_grpc_encoder
-        asyncio.run(serve_grpc_encoder(server_args))
-    elif server_args.grpc_mode:
-        # gRPC 模式
+    server_args.resolve_once()
+    cfg = resolving_view(server_args)
+    if cfg.encoder_only:
+        if cfg.smg_grpc_mode or cfg.grpc_mode:
+            from sglang.srt.disaggregation.encoder.grpc_server import serve_grpc_encoder
+            asyncio.run(serve_grpc_encoder(server_args))
+        else:
+            from sglang.srt.disaggregation.encoder.http_server import launch_server
+            launch_server(server_args)
+    elif cfg.smg_grpc_mode:
+        # 旧 SMG gRPC-only 路径
         from sglang.srt.entrypoints.grpc_server import serve_grpc
         asyncio.run(serve_grpc(server_args))
-    elif server_args.use_ray:
+    elif cfg.use_ray:
         # Ray 模式
         from sglang.srt.ray.http_server import launch_server
         launch_server(server_args)
@@ -64,13 +73,14 @@ def run_server(server_args):
         launch_server(server_args)
 ```
 
-四条分支，**默认 HTTP**。下面我们只跟默认路径。
+encoder-only 可走 HTTP 或 gRPC；`smg_grpc_mode` 是旧的 gRPC-only 路径。原生 Rust gRPC
+由 `--grpc-port` 在默认 HTTP server 旁边启动，不经过这个 `elif`。下面只跟默认 HTTP 路径。
 
 ---
 
-## 3. `http_server.launch_server`（2335+）
+## 3. `http_server.launch_server`（2776+）
 
-源码：[`http_server.py:2335`](../sglang/python/sglang/srt/entrypoints/http_server.py)。
+源码：[`http_server.py:2776`](../sglang/python/sglang/srt/entrypoints/http_server.py)。
 
 ```python
 def launch_server(
@@ -148,7 +158,7 @@ def _launch_subprocesses(server_args, ...):
 
 ### 3.2 `_setup_and_run_http_server`
 
-源码：[`http_server.py:2133`](../sglang/python/sglang/srt/entrypoints/http_server.py)。
+源码：[`http_server.py:2518`](../sglang/python/sglang/srt/entrypoints/http_server.py)。
 
 ```python
 def _setup_and_run_http_server(server_args, tokenizer_manager, ...):
@@ -169,7 +179,7 @@ def _setup_and_run_http_server(server_args, tokenizer_manager, ...):
 
 注意：
 
-- SGLang 默认 HTTP server 是 **Granian**（Rust 写的 ASGI server，比 Uvicorn 快）；可以切回 Uvicorn。
+- 默认路径仍是 Python HTTP server（FastAPI + Uvicorn/uvloop）；启用 `SGLANG_RUST_SERVER` 时，Rust server 负责 HTTP 数据面，gRPC 可通过 `--grpc-port` 并行暴露。
 - 所有 OpenAI 兼容 API 都在 [`entrypoints/openai/`](../sglang/python/sglang/srt/entrypoints/openai/) 下。
 - `/metrics` 是 Prometheus；`/health`、`/health_generate` 是健康检查。
 
@@ -202,8 +212,9 @@ sequenceDiagram
     participant Detok as Detokenizer subproc
     participant HTTP as HTTP server
 
-    CLI->>Main: python -m sglang.launch_server ...
-    Main->>Main: load_plugins() + prepare_server_args()
+    CLI->>Main: sglang serve MODEL_PATH ...
+    Main->>Main: registry backend detection + load_plugins()
+    Main->>Main: prepare_server_args() + run_server()
     Main->>Main: Engine._launch_subprocesses
     Main->>Sched: spawn (multiprocessing)
     Main->>Detok: spawn
@@ -243,24 +254,24 @@ sequenceDiagram
 
 - 卡在 "Init torch distributed" → NCCL 网络问题。
 - 卡在 "Load weight" → 模型下载或加载 IO 瓶颈。
-- "Capture cuda graph" 超 60s → cuda graph 数量过多（看 `--cuda-graph-bs`）。
+- "Capture cuda graph" 超 60s → cuda graph 数量/编译较多（看 `--cuda-graph-bs-decode` 与 prefill backend）。
 
 ---
 
 ## 7. 优雅关闭
 
-源码：`_close_main_process_sockets`（[`http_server.py:2086`](../sglang/python/sglang/srt/entrypoints/http_server.py)）+ `kill_process_tree`（[`utils.py`](../sglang/python/sglang/srt/utils/)）。
+源码：[`cli/serve.py:166`](../sglang/python/sglang/cli/serve.py)、
+[`engine.py:1236`](../sglang/python/sglang/srt/entrypoints/engine.py) 和
+[`http_server.py:2440`](../sglang/python/sglang/srt/entrypoints/http_server.py)。
 
 收到 SIGTERM / SIGINT 时：
 
-1. HTTP server 停止接新连接。
-2. 等所有 in-flight 请求完成（有超时）。
-3. 给子进程发 SIGTERM。
-4. 等子进程退出。
-5. 关 ZMQ socket。
-6. 强制 kill 残留子进程树。
+1. Uvicorn（默认）处理 SIGINT/SIGTERM；启用 HTTP/2 时，嵌入式 Granian 也显式注册 `server.stop`。
+2. CLI 的 `finally` 和 `Engine.shutdown` 停止 subprocess watchdog，关闭 RPC socket，并清理 scheduler/detokenizer 等子进程。
+3. `kill_process_tree(..., wait_timeout=60)` 给退出留出上限，随后处理残留进程。
 
-K8s preStop hook 经常配 `sleep 30 && curl -X POST /shutdown` 来触发优雅退出。
+当前源码没有通用的 `POST /shutdown` 运维合同。Kubernetes 应让 Pod 收到 SIGTERM，配置足够的
+`terminationGracePeriodSeconds`，并先从 Service/Gateway 摘除流量；不要依赖未注册的端点。
 
 ---
 
@@ -289,24 +300,26 @@ launch_server(server_args, run_scheduler_process_func=my_scheduler)
 
 | 内容 | 文件:行 |
 | --- | --- |
-| 主入口 | [`launch_server.py`](../sglang/python/sglang/launch_server.py)（全文） |
-| 默认 HTTP launch_server | [`http_server.py:2335`](../sglang/python/sglang/srt/entrypoints/http_server.py) |
+| Console script | [`cli/main.py`](../sglang/python/sglang/cli/main.py) |
+| `serve` backend 分派 | [`cli/serve.py:166`](../sglang/python/sglang/cli/serve.py) |
+| LLM server 分派 / 兼容入口 | [`launch_server.py`](../sglang/python/sglang/launch_server.py) |
+| 默认 HTTP launch_server | [`http_server.py:2776`](../sglang/python/sglang/srt/entrypoints/http_server.py) |
 | `Engine._launch_subprocesses` | [`engine.py`](../sglang/python/sglang/srt/entrypoints/engine.py) |
-| `_setup_and_run_http_server` | [`http_server.py:2133`](../sglang/python/sglang/srt/entrypoints/http_server.py) |
+| `_setup_and_run_http_server` | [`http_server.py:2518`](../sglang/python/sglang/srt/entrypoints/http_server.py) |
 | 路由注册 | [`entrypoints/openai/`](../sglang/python/sglang/srt/entrypoints/openai/) |
 | ServerArgs | [`server_args.py`](../sglang/python/sglang/srt/server_args.py) |
 | PortArgs | [`io_struct.py`](../sglang/python/sglang/srt/managers/io_struct.py) |
-| Watchdog | [`http_server.py:_close_main_process_sockets`](../sglang/python/sglang/srt/entrypoints/http_server.py) 附近 |
-| Scheduler 进程入口 | [`scheduler.py:run_scheduler_process`](../sglang/python/sglang/srt/managers/scheduler.py)（3837） |
-| Detokenizer 进程入口 | [`detokenizer_manager.py:run_detokenizer_process`](../sglang/python/sglang/srt/managers/detokenizer_manager.py)（426） |
+| 子进程 watchdog | [`utils/watchdog.py`](../sglang/python/sglang/srt/utils/watchdog.py) |
+| Scheduler 进程入口 | [`scheduler.py:run_scheduler_process`](../sglang/python/sglang/srt/managers/scheduler.py)（5254） |
+| Detokenizer 进程入口 | [`detokenizer_manager.py:run_detokenizer_process`](../sglang/python/sglang/srt/managers/detokenizer_manager.py)（537） |
 
 ---
 
 ## 10. 小结
 
-- 入口极简（`launch_server.py` < 100 行）；真正复杂在 `http_server.launch_server` 里。
+- `sglang serve` 先做 backend 检测；LLM 路径再进入 `launch_server.run_server`，真正复杂在 `http_server.launch_server`。
 - `_launch_subprocesses` 拉起 Scheduler（每 TP rank 一个）+ Detokenizer 子进程。
-- HTTP server 默认 Granian / Uvicorn，注册 OpenAI 兼容路由。
+- HTTP server 默认使用 Uvicorn；HTTP/2 路径使用 Granian，并注册 OpenAI 兼容路由。
 - 启动绝大多数时间在 model load + CUDA Graph 捕获。
 - 可通过传 `*_func` 回调自定义启动逻辑而不必 fork 仓库。
 
@@ -314,7 +327,7 @@ launch_server(server_args, run_scheduler_process_func=my_scheduler)
 
 ## 11. 自检
 
-1. **`python -m sglang.launch_server --tp 4` 会起几个进程？**
+1. **`sglang serve MODEL_PATH --tp 4` 的标准单-tokenizer路径会起几个主要进程？**
 
    <details><summary>答案</summary>
 
@@ -328,7 +341,7 @@ launch_server(server_args, run_scheduler_process_func=my_scheduler)
    <details><summary>答案</summary>
 
    SIGKILL 不可被捕获，父进程立刻死，**子进程变孤儿**：Scheduler 子进程还持有 GPU context 和 ZMQ socket，端口和显存都不释放。下次启动会报端口被占 / CUDA OOM。
-   SIGTERM 可被捕获，`launch_server.py` 的 `finally: kill_process_tree(...)` 会优雅传播给子进程，等当前请求处理完、关 ZMQ、释放 GPU。
+   SIGTERM 可被 HTTP server 捕获，CLI 的 `finally: kill_process_tree(...)` 和 engine shutdown 负责停止 watchdog、关闭相关 socket 并回收子进程/GPU context。
    K8s 默认发 SIGTERM 然后等 `terminationGracePeriodSeconds`，再发 SIGKILL；所以 grace period 一定要给够（70B 模型至少 60-120s）。
    </details>
 
@@ -336,10 +349,10 @@ launch_server(server_args, run_scheduler_process_func=my_scheduler)
 
    <details><summary>答案</summary>
 
-   (a) **graph batch size 列表太长**：默认 9 个 bs（1,2,4,8,16,32,64,128,256），70B 模型每个 bs capture 要 5-10s，累计 1 分钟+。减 `--cuda-graph-bs "1,32,128"` 即可。
+   (a) **graph batch size 列表太长**：capture 档位越多，启动越慢；用 `--cuda-graph-bs-decode 1 32 128` 做对照。
    (b) **同时开了 `--enable-torch-compile`**：compile + graph 双重开销，每 bs 多花 5-20s。
    (c) **模型超大** 或 **TP 通信慢**：每个 graph 录制时也要走 AllReduce，NCCL 慢则整体慢。
-   (d) **首次运行**：torch.compile 缓存空、Inductor 编译。debug 期间用 `--disable-cuda-graph` 跳过。
+   (d) **首次运行**：torch.compile 缓存空、Inductor 编译。debug 期间可用 `--cuda-graph-backend-decode disabled --cuda-graph-backend-prefill disabled` 跳过 graph capture。
    </details>
 
 4. **我想拦截每个新请求加自定义鉴权，应该在哪里挂？**
@@ -347,22 +360,20 @@ launch_server(server_args, run_scheduler_process_func=my_scheduler)
    <details><summary>答案</summary>
 
    两个推荐位置：
-   (a) **FastAPI 中间件**：在 `_setup_and_run_http_server`（[`http_server.py:2133`](../sglang/python/sglang/srt/entrypoints/http_server.py)）注册 FastAPI 路由前，加 `app.middleware("http")` 鉴权层。最干净，鉴权失败直接 401，请求不进 TM。
+   (a) **FastAPI 中间件**：在 `_setup_and_run_http_server`（[`http_server.py:2518`](../sglang/python/sglang/srt/entrypoints/http_server.py)）注册 FastAPI 路由前，加 `app.middleware("http")` 鉴权层。最干净，鉴权失败直接 401，请求不进 TM。
    (b) **`launch_server` 的 callback** ：`launch_server(server_args, launch_callback=my_setup)` 里挂自己的中间件注册逻辑。
    不推荐改 `TokenizerManager.generate_request` —— 入侵性太强，不便于版本升级。
    外层方案（nginx / envoy / Istio）也可，规模上更建议走这条路。
    </details>
 
-5. **Granian 和 Uvicorn 的差异在哪里？为什么 SGLang 默认 Granian？**
+5. **当前什么时候使用 Granian，什么时候使用 Uvicorn？**
 
    <details><summary>答案</summary>
 
-   Granian 是 Rust 写的 ASGI server（基于 hyper），相比 Uvicorn（纯 Python，基于 uvloop+httptools）有：
-   (a) **更低的 HTTP 解析开销**：Rust 解析每请求节省 0.05-0.1 ms。
-   (b) **更好的并发模型**：tokio 多线程 vs Python asyncio + GIL。
-   (c) **更稳的高 QPS 表现**：10k+ QPS 时 Uvicorn 会因 GIL 出现尾延迟。
-   SGLang 默认 Granian 是为了把 HTTP 层从 TM 的瓶颈中剥离。可以 `--http-server uvicorn` 切回（兼容性 fallback）。
-   差距在低 QPS 时基本看不出（< 5% 时延差异）。
+   默认单-tokenizer Python HTTP 路径使用 Uvicorn + uvloop。启用 `--enable-http2` 时，
+   `_run_granian_server` 使用 Granian；多 tokenizer 时它可启动多个 Granian worker。
+   此外 `SGLANG_RUST_SERVER` 是另一条 Rust 数据面路径，不能和 Granian ASGI server 混为一谈。
+   当前没有 `--http-server` 选择 flag；是否启用 HTTP/2 应按客户端协议、稳定性和目标 QPS 压测决定。
    </details>
 
 ---
@@ -372,6 +383,6 @@ launch_server(server_args, run_scheduler_process_func=my_scheduler)
 - [`02-tokenizer-manager.md`](02-tokenizer-manager.md) — 进入 TM 内部。
 - [`03-scheduler.md`](03-scheduler.md) — 进入 Scheduler 内部。
 - [`07-detokenizer.md`](07-detokenizer.md) — 进入 Detokenizer 内部。
-- 源码：[`launch_server.py`](../sglang/python/sglang/launch_server.py)、[`entrypoints/http_server.py`](../sglang/python/sglang/srt/entrypoints/http_server.py)。
+- 源码：[`cli/serve.py`](../sglang/python/sglang/cli/serve.py)、[`launch_server.py`](../sglang/python/sglang/launch_server.py)、[`entrypoints/http_server.py`](../sglang/python/sglang/srt/entrypoints/http_server.py)。
 
-> 上游源码起点：[`sglang/python/sglang/launch_server.py`](../sglang/python/sglang/launch_server.py)。
+> 上游源码起点：[`sglang/python/sglang/cli/main.py`](../sglang/python/sglang/cli/main.py)。

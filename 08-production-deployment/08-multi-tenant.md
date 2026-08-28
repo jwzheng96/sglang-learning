@@ -76,7 +76,7 @@ client = OpenAI(base_url="...", default_headers={"X-Tenant-Id": "..."})
 启动：
 
 ```bash
-python -m sglang.launch_server \
+sglang serve MODEL_PATH \
     --enable-priority-scheduling \
     --default-priority-value 5 \
     ...
@@ -139,7 +139,7 @@ Prometheus 标签拆 tenant：
 
 ```
 sglang:num_requests_total{tenant="a"}
-sglang:e2e_first_token_latency_seconds_bucket{tenant="b"}
+sglang:time_to_first_token_seconds_bucket{tenant="b"}
 sglang:cache_hit_rate{tenant="c"}
 ```
 

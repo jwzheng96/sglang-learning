@@ -164,7 +164,7 @@ step 4: A B   E     C 完成 → 出去
 GPU 利用率显著提高。vLLM 把这个做成 v0 的核心招牌；SGLang 在这个基础上更进一步加了 **cache-aware** 排序。
 
 > 想看这个机制的最早论文：Orca (OSDI '22)；在 vllm-learning 里有
-> [vllm-learning/02-core-concepts/02-continuous-batching.md](../../vllm/vllm-learning/02-core-concepts/02-continuous-batching.md)
+> [vllm-learning/02-core-concepts/02-continuous-batching.md](https://github.com/jwzheng96/vllm-learning-book/blob/main/02-core-concepts/02-continuous-batching.md)
 > 详细展开，本书不重复。
 
 ---
@@ -266,16 +266,19 @@ sequenceDiagram
 
    无缓存：每用户 prefill 3000 token + user_query（设 100 token）≈ 3100 token，100 次 ≈ 310k token prefill。
    有缓存：第一次完整 prefill 3100 token；之后 99 次只 prefill 100 token user_query → 共 `3100 + 99×100 = 13000` token。
-   节省 ≈ `(310000 - 13000) / 310000 ≈ 95.8%` 的 prefill 算力。
-   实际 TTFT 改善还要看长度平方关系（Attn 是 O(N²)）：`(100/3100)² ≈ 0.1%` 的 prefill **时延**，TTFT 降到原来的 ~3%。
+   若只按需要执行投影 / MLP 的新 token 数估算，减少约 `(310000 - 13000) / 310000 ≈ 95.8%`；
+   但新 suffix 的 attention 仍要读取并关注缓存 prefix，不能把时延写成 `(100/3100)^2`。
+   对单个长度 3100、命中 3000 的请求，causal-attention score 工作量比例近似
+   `1 - (3000/3100)^2 ≈ 6.35%`，投影 / MLP token 工作量约 `100/3100 ≈ 3.23%`。
+   实际 TTFT 还包含调度、kernel launch 和带宽成本，应以 benchmark 为准。
    </details>
 
 4. **静态 batch 和 continuous batching 在 GPU 利用率上的差异，主要因为什么？**
 
    <details><summary>答案</summary>
 
-   静态 batch：N 路请求生成长度不一，**最慢的拖死全 batch**。后期只剩 1-2 路在 decode，其它 slot 空转。平均利用率 = ∑生成长度 / (N × 最长生成长度)，常 < 50%。
-   Continuous batching：每"一步"（iteration）重新决定本步喂哪些请求，谁完成谁出去、谁新进来谁加入。slot 不会空转。平均利用率可到 85-95%。
+   静态 batch：N 路请求生成长度不一，**最慢的拖死全 batch**。后期只剩少数请求 decode，其它 slot 空转；理想化有效 slot 比例是 `∑生成长度 / (N × 最长生成长度)`。
+   Continuous batching：每个 iteration 重新决定本步喂哪些请求，谁完成谁出去、谁新进来谁加入，从而减少空 slot；实际 GPU 利用率取决于请求分布和 kernel。
    核心使能：**iteration 级调度** + **paged/radix KV**（让请求随便加进 / 出 batch 而不破坏内存布局）。
    </details>
 
@@ -295,7 +298,7 @@ sequenceDiagram
 
 - **继续打基础** → [`01-overview/01-what-is-sglang.md`](01-what-is-sglang.md)（SGLang 是什么、和 vLLM 不同的几个点）
 - **直接进核心** → [`02-core-concepts/01-radix-attention.md`](../02-core-concepts/01-radix-attention.md)
-- **对比 vLLM 视角学** → 先看 [`vllm-learning/01-overview/00-prerequisites.md`](../../vllm/vllm-learning/01-overview/00-prerequisites.md) 复习相同基础，再回来读 §5 的 SGLang 特色对比。
+- **对比 vLLM 视角学** → 先看 [`vllm-learning/01-overview/00-prerequisites.md`](https://github.com/jwzheng96/vllm-learning-book/blob/main/01-overview/00-prerequisites.md) 复习相同基础，再回来读 §5 的 SGLang 特色对比。
 - **动手** → [`07-hands-on/01-setup.md`](../07-hands-on/01-setup.md)，把 SGLang 装起来 + 起 server，对照本章的概念看 metrics。
 
 > 上游源码起点：`sglang/python/sglang/launch_server.py`

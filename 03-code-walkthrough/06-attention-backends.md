@@ -32,7 +32,7 @@
 切换：
 
 ```bash
-python -m sglang.launch_server --attention-backend flashinfer
+sglang serve MODEL_PATH --attention-backend flashinfer
 # 或 triton, flashinfer-mla, flashmla, torch, ...
 ```
 
@@ -47,20 +47,29 @@ python -m sglang.launch_server --attention-backend flashinfer
 ```python
 class AttentionBackend(ABC):
     def init_forward_metadata(self, forward_batch):
-        """在 forward 前预算 page table、index、wrapper 等。"""
+        """Eager 入口：依次执行 out_graph 与 in_graph metadata 准备。"""
+
+    def init_forward_metadata_out_graph(self, forward_batch, in_capture=False):
+        """CPU / 动态 shape / host 侧准备；capture 与 replay 都在 graph 外调用。"""
+
+    def init_forward_metadata_in_graph(self, forward_batch):
+        """静态 shape GPU 操作；capture 时录入 graph，replay 时自动执行。"""
 
     def forward(self, q, k, v, layer, forward_batch):
-        """单层 attention 计算。"""
+        """按 mode 分派到 forward_decode / forward_extend / forward_mixed。"""
 
-    def init_cuda_graph_state(self, max_bs):
+    def init_cuda_graph_state(self, max_bs, max_num_tokens):
         """CUDA Graph 录制时分配持久化张量。"""
 
-    def init_forward_metadata_capture_cuda_graph(self, ...):
-        """CUDA Graph 录制时调用。"""
+    def init_forward_metadata_for_breakable_cuda_graph_capture(self, forward_batch):
+        """BCG capture 创建地址稳定的 metadata。"""
 
-    def init_forward_metadata_replay_cuda_graph(self, ...):
-        """CUDA Graph 回放时调用。"""
+    def prepare_forward_metadata_for_breakable_cuda_graph_replay(self, ...):
+        """BCG replay 前原地刷新 capture metadata。"""
 ```
+
+旧的 `init_forward_metadata_capture_cuda_graph` / `...replay_cuda_graph` 已从 ABC
+删除；out-of-tree backend 必须迁到 `out_graph(..., in_capture)` / `in_graph(...)` 合同。
 
 注册表：[`attention_registry.py`](../sglang/python/sglang/srt/layers/attention/attention_registry.py)。
 ModelRunner 启动时按 `--attention-backend` 字符串查注册表实例化。
@@ -69,7 +78,7 @@ ModelRunner 启动时按 `--attention-backend` 字符串查注册表实例化。
 
 ## 3. FlashInfer Backend（114+）
 
-源码：[`flashinfer_backend.py:114`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py)（`class FlashInferAttnBackend`）。
+源码：[`flashinfer_backend.py:292`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py)（`class FlashInferAttnBackend`；wrapper 枚举在 114）。
 
 ### 3.1 Wrapper 概念
 
@@ -128,7 +137,20 @@ class WrapperDispatch(Enum):
     ...
 ```
 
-`init_forward_metadata` 根据当前 batch 形态选 wrapper（[`flashinfer_backend.py:953`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py) 的 `FlashInferIndicesUpdaterDecode`）。
+`init_forward_metadata` 根据当前 batch 形态选 wrapper（[`flashinfer_backend.py:936`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py)；decode updater 定义在 1520）。
+
+### 3.5 AITER 的 gfx950 MTP 特化
+
+当前 `origin/main` 还包含一条只在 AMD gfx950（CDNA4）上启用的 MTP verify 快路径。AITER
+在 [`aiter_backend.py:2308`](../sglang/python/sglang/srt/layers/attention/aiter_backend.py)
+按 **形状** 而不是模型名称做门控：`1 < max_q_len <= 4`、KV 长度大于 512、16:1
+GQA、Q/KV head_dim 为 256、page size 为 16，且 Q 为 BF16、K/V 为 FP8。满足条件时，
+调用 [`unified_attention_3d_mtp_func`](../sglang/python/sglang/kernels/ops/attention/unified_attention_3d_mtp.py)
+（定义于 `:605`），使用 3D split-K Triton kernel；否则回退到普通 unified attention。
+
+这条路径是针对 Qwen3.5-397B-A17B 在 TP1/TP2 的已验证特化，不能把它泛化为所有 AMD
+GPU、所有 MTP batch 或所有 Qwen 模型。升级 SGLang 后若要判断是否命中，应同时检查
+`aiter_backend.py` 的门控条件和实际 GPU 架构，而不要只看 `--attention-backend aiter`。
 
 ---
 
@@ -281,8 +303,8 @@ register_attention_backend("my_backend", MyBackend)
 | 抽象基类 | [`base_attn_backend.py`](../sglang/python/sglang/srt/layers/attention/base_attn_backend.py) |
 | 注册表 | [`attention_registry.py`](../sglang/python/sglang/srt/layers/attention/attention_registry.py) |
 | FlashInfer 主体 | [`flashinfer_backend.py`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py) |
-| FlashInfer Updater（per-batch metadata） | [`flashinfer_backend.py:953`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py) |
-| Cascade wrapper dispatcher | [`flashinfer_backend.py:58`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py)（`WrapperDispatch`） |
+| FlashInfer Updater（per-batch metadata） | [`flashinfer_backend.py:1520`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py) |
+| Cascade wrapper dispatcher | [`flashinfer_backend.py:114`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py)（`WrapperDispatch`） |
 | FlashInfer MLA | [`flashinfer_mla_backend.py`](../sglang/python/sglang/srt/layers/attention/flashinfer_mla_backend.py) |
 | FlashMLA | [`flashmla_backend.py`](../sglang/python/sglang/srt/layers/attention/flashmla_backend.py) |
 | FlashAttention | [`flashattention_backend.py`](../sglang/python/sglang/srt/layers/attention/flashattention_backend.py) |
@@ -319,7 +341,7 @@ register_attention_backend("my_backend", MyBackend)
    `page_indices: [int32]` —— flat 数组，依次列出所有请求用到的 page id。
    `page_indptr: [int32, batch_size+1]` —— CSR-style 行起止指针，`page_indices[page_indptr[r]:page_indptr[r+1]]` 是请求 r 的 page 列表。
    `last_page_len: [int32, batch_size]` —— 每请求最后一 page 实际占用多少 token（不是满 page 时尾部 padding 信息）。
-   FlashInfer kernel 通过这三个张量 + 全局 KV pool 张量做间接访问。SGLang 在 `FlashInferIndicesUpdaterDecode.update_metadata`（[`flashinfer_backend.py:953`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py)）从 RadixCache 翻译出来。
+   FlashInfer kernel 通过这三个张量 + 全局 KV pool 张量做间接访问。SGLang 在 `FlashInferIndicesUpdaterDecode`（[`flashinfer_backend.py:1520`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py)）从 RadixCache 翻译出来。
    </details>
 
 3. **Cascade Inference 的数学等价怎么写？**
@@ -349,8 +371,8 @@ register_attention_backend("my_backend", MyBackend)
 
    **太大**：占固定显存（几百 MB 到几 GB），挤压 KV pool 容量 → max_running_requests 降、cache 容量小 → 吞吐降。
    **太小**：`wrapper.plan(...)` 报 "workspace insufficient"，启动时直接失败；运行时大 batch + 长 seq + 多层 cascade 突然超限时 forward 报错。
-   合理估算：基础 128 MB；每多 64 并发 +50 MB；MLA / cascade 多层多加 200 MB；启动时观察 `cuda graph capture` 阶段的峰值显存。
-   实战：用 `--flashinfer-workspace-size` 调，遇到 OOM 先看是 KV pool OOM 还是 workspace plan 失败两类不同的 case。
+   当前默认是 384 MiB，部分 Qwen/MiMo 架构自动提高到 512 MiB，deterministic inference 提高到 2 GiB；实际需求由 wrapper/形状决定。
+   实战：用 `SGLANG_FLASHINFER_WORKSPACE_SIZE`（字节）覆盖，遇到 OOM 先区分 KV pool OOM 与 workspace plan 失败。
    </details>
 
 ---

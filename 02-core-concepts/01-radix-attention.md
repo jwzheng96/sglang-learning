@@ -1,7 +1,7 @@
 # RadixAttention：用 Radix Tree 管理前缀缓存
 
 > **谁该读这一篇？** 想真的弄懂 SGLang 招牌算法、能讲明白和 PagedAttention 的设计差异的工程师。
-> **前置阅读：** [`01-overview/00-prerequisites.md`](../01-overview/00-prerequisites.md)（KV cache、prefix cache 的基本概念）；最好对 PagedAttention 有印象（[`vllm-learning/02-core-concepts/01-paged-attention.md`](../../vllm/vllm-learning/02-core-concepts/01-paged-attention.md)）。
+> **前置阅读：** [`01-overview/00-prerequisites.md`](../01-overview/00-prerequisites.md)（KV cache、prefix cache 的基本概念）；最好对 PagedAttention 有印象（[`vllm-learning/02-core-concepts/01-paged-attention.md`](https://github.com/jwzheng96/vllm-learning-book/blob/main/02-core-concepts/01-paged-attention.md)）。
 > **耗时：** 45 分钟
 > **学完能：**
 > 1. 画出 RadixTree 的核心数据结构，说出每个字段为什么存在；
@@ -29,7 +29,7 @@
 | 路线 | 代表 | 单位 | 数据结构 | 命中粒度 |
 | --- | --- | --- | --- | --- |
 | **Block 级 hash** | vLLM | 16 token 的 block | `dict[hash → block_id]` | 必须整块命中 |
-| **Token 级 radix** | SGLang | 1 token（默认 page=1） | radix tree | 可以止于任意 token |
+| **Token 级 radix** | SGLang 的 page=1 路径 | 1 token | radix tree | 可以止于任意 token |
 
 各有取舍。SGLang 的选择是为了在"复杂程序复用"场景做到极致：当一个请求只命中前缀 1500 token 中的 1490 个，hash 表做不到（最后那部分 block 凑不齐 16 token 会被算两次），radix tree 可以精确止住。
 
@@ -37,7 +37,7 @@
 
 ## 2. RadixTree 数据结构
 
-源码：[`sglang/python/sglang/srt/mem_cache/radix_cache.py:208`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)（`class TreeNode`）。
+源码：[`sglang/python/sglang/srt/mem_cache/radix_cache.py:238`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)（`class TreeNode`）。
 
 ```python
 class TreeNode:
@@ -56,11 +56,16 @@ class TreeNode:
         ...
 ```
 
+上面的字段对应基础 `RadixCache` 的节点视图，便于理解最长前缀匹配和设备 KV 索引。
+启用 HiCache 或多组件缓存时，生产路径由 `UnifiedRadixCache` 组合
+`unified_cache/` 中的 tree core/components，并通过 storage attachment 管理设备、主机和
+L3 存储生命周期；不要假定所有组件都直接挂在 `TreeNode.host_value` 上。
+
 **关键设计**：
 
 - **边上存 token 序列**（`key: RadixKey`），不是节点上存。这样"分裂"操作（一条边被中途打断）就是把一个节点裂成两个。
 - **value 存的是 KV cache 的物理索引**（device_indices: int64 tensor），不是直接存 KV 张量。真正的 KV 在另一块 memory pool 里，这里只是指针。
-- **lock_ref 和 host_ref_counter** 分别管"设备 KV 在用"和"CPU 镜像在用"——SGLang 支持 KV 异步 offload 到 CPU 内存（HiCache）。
+- **lock_ref 和 host_ref_counter** 在基础 cache 中分别管"设备 KV 在用"和"CPU 镜像在用"——SGLang 支持 KV 异步 offload 到 CPU 内存（HiCache）；UnifiedRadixCache 还会为各组件维护独立的 host/storage 状态。
 - **defaultdict(TreeNode)** 让插入时不用判 `if key in children`，直接 `children[token_id]` 就有了，简化代码。
 
 ### 树的形状（举例）
@@ -86,7 +91,7 @@ class TreeNode:
 
 ### 3.1 match_prefix：找最长命中
 
-入口：[`radix_cache.py:361`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)。
+入口：[`radix_cache.py:377`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)。
 
 ```python
 def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
@@ -136,13 +141,13 @@ def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
 - 不同 sampling salt / cache version。
 - RAG 上下文不同但 prompt 相同的请求（如果业务要求严格隔离）。
 
-源码 docstring 直接说了这点（[`radix_cache.py:368`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)）：
+源码 docstring 直接说了这点（[`radix_cache.py:377`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)）：
 
 > Entries that share identical leading token ids but have different `extra_key` values are intentionally kept disjoint and never share prefix nodes.
 
 ### 3.2 insert：把新算好的 KV 挂进树
 
-入口：[`radix_cache.py:421`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)。
+入口：[`radix_cache.py:437`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)。
 
 请求 prefill 完成后，新算的 KV 物理索引需要"挂"到 radix tree 上，供后续请求复用。
 algorithm 类似 match_prefix：
@@ -156,7 +161,7 @@ algorithm 类似 match_prefix：
 
 ### 3.3 evict：显存压力下淘汰
 
-入口：[`radix_cache.py:561`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)。
+入口：[`radix_cache.py:593`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)。
 
 显存满了怎么腾地方？SGLang 默认是 **LRU + 引用计数保护**：
 
@@ -273,7 +278,8 @@ key = key.page_aligned(self.page_size)   # 截掉零头
 代价：尾部不到一个 page 的部分不参与匹配。
 收益：每条边的 KV 索引更整齐，attention kernel 可以用更大的 cascade。
 
-PagedAttention 的 block_size 在概念上对应 SGLang 的 page_size，但 vLLM 默认 16、SGLang 默认 1。后者依赖 FlashInfer 的 cascade 在 page_size=1 时也能高效。
+PagedAttention 的 block size 在概念上对应 SGLang 的 page size。SGLang 会按平台、模型和 backend
+解析 page size；page=1 路径提供 token 级命中，而部分 backend 会强制更大的页。
 
 ---
 
@@ -281,15 +287,18 @@ PagedAttention 的 block_size 在概念上对应 SGLang 的 page_size，但 vLLM
 
 记 $L_{\text{prompt}}$ 为请求 prompt 长度，$L_{\text{hit}}$ 为命中的前缀长度，$L_{\text{out}}$ 为生成长度。
 
-朴素无缓存：每请求 prefill 算力 $\propto L_{\text{prompt}}^2$。
-有 prefix cache：prefill 算力 $\propto (L_{\text{prompt}} - L_{\text{hit}})^2$。
+对 causal attention，完整 prompt 的 attention-score 工作量近似
+$\sum_{i=1}^{L_{\text{prompt}}} i$。命中 prefix 后，新 suffix 仍需关注缓存的 K/V，
+所以不能简单写成 $(L_{\text{prompt}} - L_{\text{hit}})^2$。
 
 **TTFT 改善**：
 
-$$\frac{\text{TTFT}_{\text{cached}}}{\text{TTFT}_{\text{naive}}} \approx \left(\frac{L_{\text{prompt}} - L_{\text{hit}}}{L_{\text{prompt}}}\right)^2$$
+$$\frac{W_{\text{attn,cached}}}{W_{\text{attn,full}}}
+\approx 1 - \left(\frac{L_{\text{hit}}}{L_{\text{prompt}}}\right)^2$$
 
-当 $L_{\text{hit}} / L_{\text{prompt}} = 0.95$（系统 prompt 占大头）：TTFT 降到 0.25%。
-**这就是 SGLang 论文里那些 "5×、10× 提升" 的数学来源**。
+当 $L_{\text{hit}} / L_{\text{prompt}} = 0.95$ 时，attention-score 工作量约剩 `9.75%`；
+只对新 token 执行的投影 / MLP 工作量约剩 `5%`。这两项加上缓存 K/V 读取、调度与固定开销，
+共同决定实际 TTFT，不能仅由命中率推出固定倍数。
 
 但有几个收益不能拿到的现实情况：
 
@@ -333,16 +342,16 @@ FlashInfer 后端的实现细节见 [`03-code-walkthrough/06-attention-backends.
 
 | 内容 | 文件:行 |
 | --- | --- |
-| `TreeNode` 定义 | [`radix_cache.py:208`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| `RadixKey`（key + extra_key） | [`radix_cache.py:66`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| `class RadixCache` 入口 | [`radix_cache.py:270`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| `match_prefix` | [`radix_cache.py:361`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| `insert` | [`radix_cache.py:421`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| `evict` | [`radix_cache.py:561`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| Scheduler 里 match_prefix 调用 | [`scheduler.py:get_next_batch_to_run`](../sglang/python/sglang/srt/managers/scheduler.py)（2348+） |
+| `TreeNode` 定义 | [`radix_cache.py:238`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `RadixKey`（key + extra_key） | [`radix_cache.py:59`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `class RadixCache` 入口 | [`radix_cache.py:303`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `match_prefix` | [`radix_cache.py:377`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `insert` | [`radix_cache.py:437`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `evict` | [`radix_cache.py:593`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| Scheduler 里 match_prefix 调用 | [`scheduler.py:get_next_batch_to_run`](../sglang/python/sglang/srt/managers/scheduler.py)（3112+） |
 | 内存池（KV 物理存储） | [`memory_pool.py`](../sglang/python/sglang/srt/mem_cache/memory_pool.py) |
-| 分配器 | [`allocator.py`](../sglang/python/sglang/srt/mem_cache/allocator.py) |
-| HiCache（CPU 镜像） | [`hiradix_cache.py`](../sglang/python/sglang/srt/mem_cache/hiradix_cache.py) |
+| 分配器 | [`allocator/`](../sglang/python/sglang/srt/mem_cache/allocator/)（`base.py` / `token.py` / `paged.py`） |
+| HiCache（分层存储） | [`unified_cache/`](../sglang/python/sglang/srt/mem_cache/unified_cache/)、[`hicache_storage.py`](../sglang/python/sglang/srt/mem_cache/hicache_storage.py) |
 
 > 建议在 IDE 里把 `radix_cache.py` 打开放在一个 split，本章放在另一个 split，对照读最直观。
 
@@ -374,7 +383,7 @@ FlashInfer 后端的实现细节见 [`03-code-walkthrough/06-attention-backends.
    <details><summary>答案</summary>
 
    不能直接 evict 有子节点的内部节点——它的 value（KV 索引）是子节点 path 的中间段，evict 了下游所有节点都没法定位 KV。
-   但**叶子被 evict 后父节点可能变成新叶子**，此时它就可以被 evict。SGLang `evict` 实现里循环检查"父是否变叶子"，逐层往上回收（见 [`radix_cache.py:561`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)）。
+   但**叶子被 evict 后父节点可能变成新叶子**，此时它就可以被 evict。SGLang `evict` 实现里循环检查"父是否变叶子"，逐层往上回收（见 [`radix_cache.py:593`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)）。
    </details>
 
 3. **`extra_key` 在什么场景下必须用？不用会发生什么？**
@@ -413,7 +422,7 @@ FlashInfer 后端的实现细节见 [`03-code-walkthrough/06-attention-backends.
 - **看代码**：[`03-code-walkthrough/05-radix-tree.md`](../03-code-walkthrough/05-radix-tree.md) 把每个函数的实现细节过一遍。
 - **理解调度怎么用这棵树**：[`02-core-concepts/03-cache-aware-scheduling.md`](03-cache-aware-scheduling.md)。
 - **理解 attention kernel 怎么用这棵树**：[`03-code-walkthrough/06-attention-backends.md`](../03-code-walkthrough/06-attention-backends.md)（FlashInfer cascade）。
-- **横向对比 vLLM**：[`vllm-learning/02-core-concepts/01-paged-attention.md`](../../vllm/vllm-learning/02-core-concepts/01-paged-attention.md)、[`04-prefix-caching.md`](../../vllm/vllm-learning/02-core-concepts/04-prefix-caching.md)。
+- **横向对比 vLLM**：[`vllm-learning/02-core-concepts/01-paged-attention.md`](https://github.com/jwzheng96/vllm-learning-book/blob/main/02-core-concepts/01-paged-attention.md)、[`04-prefix-caching.md`](https://github.com/jwzheng96/vllm-learning-book/blob/main/02-core-concepts/04-prefix-caching.md)。
 - **动手实验**：[`07-hands-on/03-debug-scheduler.md`](../07-hands-on/03-debug-scheduler.md)，把 print 加在 `match_prefix` 里看树怎么长大。
 
 > 上游源码起点：[`sglang/python/sglang/srt/mem_cache/radix_cache.py`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)。

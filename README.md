@@ -1,12 +1,31 @@
 # SGLang 学习手册
 
-[![SGLang](https://img.shields.io/badge/sglang-ed85bcf_(2026--05)-1a4d80)](https://github.com/sgl-project/sglang/tree/ed85bcf8c3639c20b7fd2970b607353db5c3abfa)
-[![Sister](https://img.shields.io/badge/sister--book-vllm--learning-8b1538)](../vllm/vllm-learning)
+[![SGLang](https://img.shields.io/badge/sglang-024a7a1_(2026--08--27)-1a4d80)](https://github.com/sgl-project/sglang/tree/024a7a1031fd7d789076f90e203e3a51b9656cb3)
+[![Sister](https://img.shields.io/badge/sister--book-vllm--learning-8b1538)](https://github.com/jwzheng96/vllm-learning-book)
 
-> 一份面向大模型推理岗的 SGLang 工程笔记，44 章，从 RadixAttention 一直写到 K8s 部署。
+> 一份面向大模型推理岗的 SGLang 工程笔记，49 章，从 RadixAttention 一直写到 K8s 部署。
 > 每章里凡是讲到具体实现，都标着 `file_path:line_number`，方便你随时跳到 SGLang 源码对照。
 >
-> 姊妹项目 [`vllm-learning`](../vllm/vllm-learning) 是同一套章节布局，写完一篇就可以跳过去看 vLLM 同位置怎么做。
+> 姊妹项目 [`vllm-learning`](https://github.com/jwzheng96/vllm-learning-book) 是同一套章节布局，写完一篇就可以跳过去看 vLLM 同位置怎么做。
+
+## 版本基线（2026-08-27）
+
+本书正文与 `sglang/` 子模块的 `024a7a1031fd7d789076f90e203e3a51b9656cb3` 对齐。阅读命令和源码时，请以这个提交为准；上游 `main` 持续变化，后续更新应先移动子模块，再重新校准行号。
+
+相较于旧版基线，当前代码有几项会影响全书的结构性变化：
+
+| 变化 | 当前入口 | 对教程的影响 |
+| --- | --- | --- |
+| `sglang serve` 统一 CLI | `python/sglang/cli/serve.py`、`launch_server.py` | 新示例优先使用 `sglang serve MODEL_PATH`；旧模块入口仍兼容但会提示迁移 |
+| ModelRunner / CUDA Graph 拆分 | `srt/model_executor/model_runner.py`、`model_executor/runner/` | Graph 捕获分为 decode 与 prefill runner，并共享进程级 memory pool / capture stream |
+| UnifiedRadixCache + HiCache 分层 | `srt/mem_cache/unified_cache/`、`hicache_storage.py` | CPU/L3 缓存支持 file、Mooncake、NIXL、3FS、AIBrix 等后端 |
+| Rust 路由与网关 | `experimental/sgl-router/`、`sgl-model-gateway/` | 路由策略、gRPC、MCP、鉴权和多模型网关分开描述 |
+| Scheduler 运行时负载发布 | `srt/managers/scheduler_components/load_publisher.py` | 可选 ZMQ PUB 按 scheduler 发布排队数、运行数与 KV 使用量，供进程外 load-aware router 订阅 |
+| Spec V2 / adaptive / DFlash / N-gram | `srt/speculative/` | adaptive EAGLE 可按 batch 与接受率切换 draft steps；启动 buffer 按所有候选档位上界分配 |
+| EP 负载均衡 | `srt/eplb/`、`srt/layers/moe/waterfill.py` | EPLB 与 Waterfill 是独立于 DeepEP 通信后端的负载策略 |
+| 权重预加载显存核算 | `model_executor/model_runner.py`、`srt/weight_cache/` | 已驻留权重会计回 KV 容量采样基线，避免高估可分给 KV pool 的显存 |
+| 多模态与扩散 | `srt/disaggregation/encoder/`、`srt/multimodal/processors/`、`multimodal_gen/` | Encoder 可独立部署；CPU 预处理自动用 2 workers；native LingBot-Video 统一 text-encoder forward 并兼容 tied Qwen3-VL embeddings |
+| MORI P/D 控制面统一 | `srt/disaggregation/common/utils.py`、`disaggregation/mori/conn.py` | MORI 使用公共 `TransferKVChunk`，按 room 汇总成功/失败并保证 Decode 状态只通知一次 |
 
 ---
 
@@ -29,7 +48,7 @@
 
 | 维度 | vllm-learning | sglang-learning（本书） |
 | --- | --- | --- |
-| 章节布局 | 9 部分 46 章 | 9 部分 44 章 |
+| 章节布局 | 9 部分 46 章 | 9 部分 49 章 |
 | Part VI | 面试准备 | **前端 DSL**（SGLang 独有） |
 | 招牌算法章节 | PagedAttention（02/01） | RadixAttention（02/01） |
 | 调度章节 | Continuous batching | Cache-aware scheduling |
@@ -110,7 +129,7 @@ flowchart LR
 
 - [`01-radix-attention.md`](02-core-concepts/01-radix-attention.md) — Radix tree 组织前缀缓存的核心算法。
 - [`02-frontend-dsl.md`](02-core-concepts/02-frontend-dsl.md) — `gen` / `select` / `fork` 六大原语。
-- [`03-cache-aware-scheduling.md`](02-core-concepts/03-cache-aware-scheduling.md) — 调度时考虑 cache 命中而非纯 FCFS。
+- [`03-cache-aware-scheduling.md`](02-core-concepts/03-cache-aware-scheduling.md) — 默认 FCFS，以及显式 LPM / DFS-weight cache-aware 排序。
 - [`04-compressed-fsm.md`](02-core-concepts/04-compressed-fsm.md) — 受约束解码：压缩自动机 + jump-ahead。
 - [`05-token-attention.md`](02-core-concepts/05-token-attention.md) — Token 级别 KV 管理 vs Page 级别。
 
@@ -118,7 +137,7 @@ flowchart LR
 
 - [`01-server-entry.md`](03-code-walkthrough/01-server-entry.md) — `launch_server.py` 的完整调用链。
 - [`02-tokenizer-manager.md`](03-code-walkthrough/02-tokenizer-manager.md) — 请求入口进程、in-flight 维护、流式回写。
-- [`03-scheduler.md`](03-code-walkthrough/03-scheduler.md) — `Scheduler.event_loop_normal` 3900+ 行精读。
+- [`03-scheduler.md`](03-code-walkthrough/03-scheduler.md) — `Scheduler.event_loop_normal` 与调度组件精读。
 - [`04-model-runner.md`](03-code-walkthrough/04-model-runner.md) — `ForwardBatch` / CUDA Graph / Sampler。
 - [`05-radix-tree.md`](03-code-walkthrough/05-radix-tree.md) — `RadixCache.match_prefix` / `insert` / `evict` 代码细节。
 - [`06-attention-backends.md`](03-code-walkthrough/06-attention-backends.md) — FlashInfer / Triton / Torch 怎么切。
@@ -128,7 +147,7 @@ flowchart LR
 ### 4. 优化 · `04-optimizations/` — 4 章
 
 - [`01-flashinfer.md`](04-optimizations/01-flashinfer.md) — Cascade Inference / Page Table API 对接。
-- [`02-speculative-decoding.md`](04-optimizations/02-speculative-decoding.md) — EAGLE / N-gram / Medusa。
+- [`02-speculative-decoding.md`](04-optimizations/02-speculative-decoding.md) — EAGLE / MTP / STANDALONE / DFLASH / DSPARK / N-gram。
 - [`03-quantization.md`](04-optimizations/03-quantization.md) — FP8 / AWQ / GPTQ / Marlin 矩阵。
 - [`04-cuda-graph.md`](04-optimizations/04-cuda-graph.md) — 何时开 / 何时关 / 捕获边界。
 
@@ -182,10 +201,10 @@ flowchart LR
 | 用户怎么调用 SGLang Server | `sglang/python/sglang/launch_server.py` |
 | 前端 DSL 解释器 | `sglang/python/sglang/lang/interpreter.py` |
 | 请求入口进程 | `sglang/python/sglang/srt/managers/tokenizer_manager.py` |
-| 调度主循环 | `sglang/python/sglang/srt/managers/scheduler.py`（3900+ 行） |
+| 调度主循环 | `sglang/python/sglang/srt/managers/scheduler.py`（当前约 5,300 行） |
 | Schedule 策略 | `sglang/python/sglang/srt/managers/schedule_policy.py`、`schedule_batch.py` |
 | RadixAttention 数据结构 | `sglang/python/sglang/srt/mem_cache/radix_cache.py` |
-| 内存池 / 分配器 | `sglang/python/sglang/srt/mem_cache/memory_pool.py`、`allocator.py` |
+| 内存池 / 分配器 | `sglang/python/sglang/srt/mem_cache/memory_pool.py`、`allocator/{base,token,paged}.py` |
 | Model Runner（前向） | `sglang/python/sglang/srt/model_executor/model_runner.py` |
 | Attention 后端 | `sglang/python/sglang/srt/layers/attention/` |
 | 模型实现 | `sglang/python/sglang/srt/models/`（llama / qwen / deepseek / mixtral…） |
@@ -197,8 +216,8 @@ flowchart LR
 | 量化 | `sglang/python/sglang/srt/layers/quantization/` |
 | 投机解码 | `sglang/python/sglang/srt/speculative/` |
 | Disaggregated（P/D 分离） | `sglang/python/sglang/srt/disaggregation/` |
-| Router | `sglang/sgl-router/`（Rust 实现） |
-| CUDA / 自定义 kernel | `sglang/sgl-kernel/` |
+| Router / Model Gateway | `sglang/experimental/sgl-router/`、`sglang/sgl-model-gateway/`（Rust 实现） |
+| CUDA / 自定义 kernel | `sglang/python/sglang/kernels/`（AOT/JIT 与 Python op 绑定） |
 | 基准测试脚本 | `sglang/python/sglang/bench_serving.py` |
 
 完整地图见 [`01-overview/04-project-structure.md`](01-overview/04-project-structure.md)。
@@ -211,7 +230,7 @@ flowchart LR
 
 **别信博客，直接看代码。** SGLang 的源码注释很克制，但 commit log 和 PR 描述讲得比任何二手解读都清楚。
 
-**先看数据结构，再看逻辑。** 读 Scheduler 之前先翻一遍 [`io_struct.py`](sglang/python/sglang/srt/managers/io_struct.py) 里的字段；读 RadixCache 之前先看 `TreeNode` 长什么样（[`radix_cache.py:208`](sglang/python/sglang/srt/mem_cache/radix_cache.py)）。字段读完，整个模块的代码就只是在维护这些字段。
+**先看数据结构，再看逻辑。** 读 Scheduler 之前先翻一遍 [`io_struct.py`](sglang/python/sglang/srt/managers/io_struct.py) 里的字段；读 RadixCache 之前先看 `TreeNode` 长什么样（[`radix_cache.py:238`](sglang/python/sglang/srt/mem_cache/radix_cache.py)）。字段读完，整个模块的代码就只是在维护这些字段。
 
 **打 print 比读注释快。** 启动 server 时加 `--log-level debug`，在 `Scheduler.event_loop_normal` 和 `RadixCache.match_prefix` 各塞一句 print，跑一次实际请求，比啃半天文档管用。
 
@@ -227,17 +246,17 @@ flowchart LR
 
 <details><summary><b>RadixAttention 与 PagedAttention 的本质区别？前缀树为什么比 hash 表更适合 prefix cache？</b></summary>
 
-PagedAttention 用 16-token 物理 block + hash 表索引，命中粒度粗（必须整块命中）；RadixAttention 用 1-token slot + radix 树，命中精确到任意 token，且分支（fork）天然共享父节点。代价是 evict 复杂、需要 FlashInfer cascade kernel。详见 [`02-core-concepts/01-radix-attention.md`](02-core-concepts/01-radix-attention.md)、源码 [`radix_cache.py:270`](sglang/python/sglang/srt/mem_cache/radix_cache.py)。
+PagedAttention 用 16-token 物理 block + hash 表索引，命中粒度粗（必须整块命中）；RadixAttention 用 1-token slot + radix 树，命中精确到任意 token，且分支（fork）天然共享父节点。代价是 evict 复杂、需要 FlashInfer cascade kernel。详见 [`02-core-concepts/01-radix-attention.md`](02-core-concepts/01-radix-attention.md)、源码 [`radix_cache.py:303`](sglang/python/sglang/srt/mem_cache/radix_cache.py)。
 </details>
 
 <details><summary><b>SGLang 的 cache-aware scheduler 在什么场景下比 FCFS 显著更好？病态情况是什么？</b></summary>
 
-收益最大：前缀复用率高 + 命中长度差异大（命中长的请求 prefill 几乎是免费的，先跑性价比高）。病态：长尾队首 starve、新业务冷启动、短 prompt 全均命中退化为 FCFS。详见 [`02-core-concepts/03-cache-aware-scheduling.md`](02-core-concepts/03-cache-aware-scheduling.md)、源码 [`schedule_policy.py:813`](sglang/python/sglang/srt/managers/schedule_policy.py)。
+收益最大：前缀复用率高 + 命中长度差异大（命中长的请求 prefill 几乎是免费的，先跑性价比高）。病态：长尾队首 starve、新业务冷启动、短 prompt 全均命中退化为 FCFS。当前默认本身是 `fcfs`，需显式选择 `lpm` / `dfs-weight` 才启用 cache-aware 排序。详见 [`02-core-concepts/03-cache-aware-scheduling.md`](02-core-concepts/03-cache-aware-scheduling.md)、源码 [`schedule_policy.py:237`](sglang/python/sglang/srt/managers/schedule_policy.py)。
 </details>
 
 <details><summary><b>压缩 FSM 比朴素 vocab mask 快多少？Jump-ahead 的代价在哪？</b></summary>
 
-复杂 JSON 输出 1.5-3× 提升；jump-ahead 配合可让"必出"段一次吐多 token，TPOT 比无约束还低。代价：编译有 100ms-数秒一次性开销（cache 复用解决）、jump-ahead 在多字节 Unicode / 边界 case 偶现退化。详见 [`02-core-concepts/04-compressed-fsm.md`](02-core-concepts/04-compressed-fsm.md)、源码 [`outlines_jump_forward.py`](sglang/python/sglang/srt/constrained/outlines_jump_forward.py)。
+收益取决于 schema、后端和字面量占比；Outlines 的 jump-ahead 可让"必出"段一次推进多个 token，但编译和 mask 成本也可能抵消收益。当前默认 grammar backend 是 `xgrammar`，应以同一 schema 的端到端 benchmark 选型。详见 [`02-core-concepts/04-compressed-fsm.md`](02-core-concepts/04-compressed-fsm.md)、源码 [`outlines_jump_forward.py`](sglang/python/sglang/srt/constrained/outlines_jump_forward.py)。
 </details>
 
 <details><summary><b>SGLang 的前端 DSL 给运行时带来了什么 vLLM 拿不到的信息？</b></summary>
@@ -247,12 +266,12 @@ PagedAttention 用 16-token 物理 block + hash 表索引，命中粒度粗（�
 
 <details><summary><b>SGLang 的三进程为什么不合一？合一的代价是什么？</b></summary>
 
-三个理由：GIL（tokenize CPU vs GPU 调度）、asyncio vs while True 范式冲突、故障隔离。合一就要在两个范式间妥协 → GPU 等 CPU、整 server 易 crash。详见 [`01-overview/02-architecture.md`](01-overview/02-architecture.md) §2、源码 [`http_server.py:2335`](sglang/python/sglang/srt/entrypoints/http_server.py)。
+三个理由：GIL（tokenize CPU vs GPU 调度）、asyncio vs while True 范式冲突、故障隔离。合一就要在两个范式间妥协 → GPU 等 CPU、整 server 易 crash。详见 [`01-overview/02-architecture.md`](01-overview/02-architecture.md) §2、源码 [`http_server.py:2776`](sglang/python/sglang/srt/entrypoints/http_server.py)。
 </details>
 
 <details><summary><b>Token-level KV 管理 vs Page-level 各自的优劣？</b></summary>
 
-Token-level（SGLang 默认 page=1）：命中精确、分支自然、需要 FlashInfer cascade，碎片略多。Page-level（vLLM 默认 16）：实现简单、locality 好、命中必须整块；适合 workload 长尾分布平。详见 [`02-core-concepts/05-token-attention.md`](02-core-concepts/05-token-attention.md)。
+Page=1 路径命中精确、分支自然，但索引更大且要求 backend 支持细粒度 indirection；大页路径索引更小、可能符合特定 kernel 布局，但命中必须页对齐。SGLang 当前会按平台、模型和 backend 解析 page size，不能假设跨平台固定为 1。详见 [`02-core-concepts/05-token-attention.md`](02-core-concepts/05-token-attention.md)。
 </details>
 
 <details><summary><b>DeepSeek-V3 这类 MoE 模型在 SGLang 上的 EP 切分细节？</b></summary>
@@ -262,12 +281,12 @@ Token-level（SGLang 默认 page=1）：命中精确、分支自然、需要 Fla
 
 <details><summary><b>SGLang router 为什么用 Rust 实现？路由策略有哪些？</b></summary>
 
-Router 要扛 50k+ QPS，Python 是瓶颈；Rust 用 tokio 多线程 + Bloom filter 做 cache-aware 路由的近似匹配。策略：random / round_robin / shortest_queue / cache_aware（默认）/ consistent_hash。详见 [`08-production-deployment/07-router.md`](08-production-deployment/07-router.md)、源码 [`sglang/rust/sgl_router/`](sglang/rust/)。
+ Router/Gateway 采用 Rust 数据面；单模型可用 `experimental/sgl-router`，多模型、PD、gRPC 和可靠性能力使用 `sgl-model-gateway`。`cache_aware` 依赖 prefix/tree 或 KV indexer 信号，策略和参数以对应 README 为准。详见 [`08-production-deployment/07-router.md`](08-production-deployment/07-router.md)、源码 [`sglang/experimental/sgl-router/`](sglang/experimental/sgl-router/) 与 [`sglang/sgl-model-gateway/`](sglang/sgl-model-gateway/)。
 </details>
 
 <details><summary><b>FlashInfer 的 Cascade Inference 在 SGLang 里如何被触发？</b></summary>
 
-`PrefillAdder` 用 DFS_WEIGHT 策略把同 RadixTree 子树的请求成簇排进同一 batch；FlashInfer Attention backend 的 `WrapperDispatch` 检测到 batch 内有共享 prefix 时，用 `MultiLevelCascadeAttentionWrapper` 而非普通 paged wrapper。详见 [`04-optimizations/01-flashinfer.md`](04-optimizations/01-flashinfer.md)、源码 [`flashinfer_backend.py:58`](sglang/python/sglang/srt/layers/attention/flashinfer_backend.py)。
+选择 `dfs-weight` 时，`SchedulePolicy` 把同 RadixTree 子树的请求排到相邻位置，再由 `PrefillAdder` 按 token/KV budget 装入本轮 batch；FlashInfer backend 的 `WrapperDispatch`（[`flashinfer_backend.py:114`](sglang/python/sglang/srt/layers/attention/flashinfer_backend.py)）检测 batch 形态后选择 paged/cascade wrapper。详见 [`04-optimizations/01-flashinfer.md`](04-optimizations/01-flashinfer.md)。
 </details>
 
 <details><summary><b>P/D 分离在 SGLang 当前的支持现状？落地路径？</b></summary>
@@ -311,8 +330,8 @@ python3 build_pdf_epub.py  # → _site/sglang-learning.pdf + .epub
 本仓库把 SGLang 上游作为 git submodule 挂载在 `sglang/`，当前固定到：
 
 ```
-commit ed85bcf8c3639c20b7fd2970b607353db5c3abfa
-        (gateway-v0.3.1-4559-ged85bcf8c, 2026-05)
+commit 024a7a1031fd7d789076f90e203e3a51b9656cb3
+        ([diffusion] Fix native LingBot-Video text encoding, 2026-08-27)
 ```
 
 第一次克隆：
@@ -322,7 +341,7 @@ git clone <this-repo-url>
 git submodule update --init --recursive
 ```
 
-更新到上游最新（注意：行号会漂，章节里的 `file_path:line_number` 索引会失效）：
+更新到上游最新（注意：行号会漂，章节里的 `file_path:line_number` 索引需要随之校准）：
 
 ```bash
 cd sglang

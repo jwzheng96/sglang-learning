@@ -47,7 +47,7 @@
 精度损失：极小（FP8 e4m3 范围足够 LLM weight）。
 速度：H100 上 FP8 matmul 是 BF16 的 2×。
 
-源码：[`fp8.py`](../sglang/python/sglang/srt/layers/quantization/fp8.py)、[`fp8_kernel.py`](../sglang/python/sglang/srt/layers/quantization/fp8_kernel.py)。
+源码：[`fp8.py`](../sglang/python/sglang/srt/layers/quantization/fp8.py)、[`kernels/ops/quantization/fp8_kernel.py`](../sglang/python/sglang/kernels/ops/quantization/fp8_kernel.py)。
 
 ### 2.2 FP4
 
@@ -120,8 +120,7 @@ KV 容量直接翻倍（80 GB H100 装下两倍长 context）。
 ### 4.1 FP8（最常用）
 
 ```bash
-python -m sglang.launch_server \
-    --model-path neuralmagic/Meta-Llama-3.1-70B-Instruct-FP8 \
+sglang serve neuralmagic/Meta-Llama-3.1-70B-Instruct-FP8 \
     --quantization fp8 \
     --tp 2
 ```
@@ -139,8 +138,7 @@ python -m sglang.launch_server \
 ### 4.3 AWQ
 
 ```bash
-python -m sglang.launch_server \
-    --model-path TheBloke/Llama-3-70B-Instruct-AWQ \
+sglang serve TheBloke/Llama-3-70B-Instruct-AWQ \
     --quantization awq
 ```
 
@@ -220,7 +218,7 @@ srt/layers/quantization/
 ├── base_config.py
 ├── base_scheme.py
 ├── fp8.py                   ← W8A8
-├── fp8_kernel.py
+├── kernels/ops/quantization/fp8_kernel.py
 ├── fp8_utils.py
 ├── fpgemm_fp8.py
 ├── fp4_utils.py

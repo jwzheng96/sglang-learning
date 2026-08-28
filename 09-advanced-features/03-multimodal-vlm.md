@@ -64,8 +64,7 @@ LLM forward
 ## 3. SGLang 启动 VLM
 
 ```bash
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2-VL-72B-Instruct \
+sglang serve Qwen/Qwen2-VL-72B-Instruct \
     --chat-template qwen2-vl \
     --tp 4 \
     --max-running-requests 32 \
@@ -92,6 +91,12 @@ ViT 编码不便宜：
 
 高 QPS 场景 ViT 会成 CPU/GPU 瓶颈。
 
+启动时不要机械地把预处理 worker 数调大。当前自动策略在 CPU 预处理时取 2；若
+fast image processor 与 scheduler 竞争同一 GPU，则取 1。只有基准测试证明当前
+模型、图片尺寸和设备能从额外并发受益时，再显式设置
+`--mm-processor-worker-num`。每个并发 worker 使用隔离的 HF processor 副本，
+克隆失败或 processor 声明不支持并发时会安全回退到单 worker。
+
 ---
 
 ## 5. Encoder Cache
@@ -105,8 +110,9 @@ ViT 编码不便宜：
 sgl.image(path, cache_id="product_image_123")
 ```
 
-或者 SGLang 自动按图像 byte hash 缓存。
-看 metric：`sglang_image_encoder_cache_hit_rate`。
+或者 SGLang 自动按图像 byte hash 缓存。当前 runtime 没有单独的
+`image_encoder_cache_hit_rate` Prometheus 指标；用请求延迟、图像编码日志和整体
+`sglang:cache_hit_rate`（仅代表文本 KV cache）联合判断，必要时做 encoder-cache 开关 A/B。
 
 ---
 
@@ -122,14 +128,12 @@ sgl.image(path, cache_id="product_image_123")
 
 ```bash
 # Encoder 节点（用小 GPU 即可）
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2-VL-72B-Instruct \
+sglang serve Qwen/Qwen2-VL-72B-Instruct \
     --encoder-only \
     --port 30100
 
 # Decoder 节点（大 GPU 跑 LLM）
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2-VL-72B-Instruct \
+sglang serve Qwen/Qwen2-VL-72B-Instruct \
     --disaggregation-mode decode \
     --port 30000
 ```

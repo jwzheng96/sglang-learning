@@ -31,7 +31,7 @@ SECTIONS = [
     "03-code-walkthrough",
     "04-optimizations",
     "05-distributed",
-    "06-interview",
+    "06-frontend-language",
     "07-hands-on",
     "08-production-deployment",
     "09-advanced-features",

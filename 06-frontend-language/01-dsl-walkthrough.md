@@ -179,12 +179,13 @@ print(react_agent.run(question="今天上海天气如何，温度乘以 2 等于
 
 ```
 qa.run(question="...")
-    └── _run_program (interpreter.py:57)
-            └── StreamExecutor.__init__
-            └── StreamExecutor.run
-                    └── for expr in program.expressions:
-                            └── execute(expr)
-                                    └── 触发 backend HTTP 请求
+    └── run_program (interpreter.py:57)
+            ├── StreamExecutor.__init__
+            ├── ProgramState(stream_executor)
+            └── run_internal → program.func(state, ...)
+                    └── ProgramState.__iadd__ → StreamExecutor.submit(expr)
+                            └── StreamExecutor._execute(expr)
+                                    └── _execute_gen / _execute_select → backend 请求
 ```
 
 **核心数据**：
@@ -337,7 +338,7 @@ except sgl.SglRuntimeError as e:
    - 函数里 3 个 gen：100 次调用 → 300 个请求（每个 ProgramState 串行 3 步）。
    - 函数里有 `fork(5)`：每次调用产生 1 + 5 = 6 个请求；100 次 → 600 个。
    100 次并发的客户端并行用 asyncio gather 提交，runtime 视角下短时间内涌入对应数量的请求；cache-aware 调度 + RadixAttention 让共享 prefix 的请求高效合批。
-   监控时看 `sglang_num_requests_total` 涨速能验证。
+   监控时看 `sglang:num_requests_total` 涨速能验证。
    </details>
 
 ---

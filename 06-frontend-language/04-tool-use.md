@@ -53,8 +53,7 @@ if msg.tool_calls:
 启动时：
 
 ```bash
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2.5-7B-Instruct \
+sglang serve Qwen/Qwen2.5-7B-Instruct \
     --tool-call-parser qwen25
 ```
 
@@ -254,13 +253,12 @@ RadixCache 命中率在 agent 场景常 > 95%。
 
 ## 8. 监控指标
 
-```
-sglang:tool_call_total{name="...", ...}
-sglang:tool_call_parse_failure_total
-sglang:tool_call_argument_invalid_total
-```
-
-`parse_failure_rate < 1%` 是健康范围。
+SGLang 当前没有注册 `sglang:tool_call_*` Prometheus 指标。server 侧可用
+`sglang:num_requests_total`、`sglang:num_aborted_requests_total` 和请求延迟观察总体健康；
+tool 名称、parser 失败和参数 schema 校验属于业务语义，应由 agent gateway 记录，例如
+`app_tool_calls_total`、`app_tool_parse_failures_total` 和
+`app_tool_argument_validation_failures_total`。失败率阈值必须由模型/parser/业务基线确定，
+不能把 1% 当作通用 SLO。
 
 ---
 
@@ -280,7 +278,7 @@ sglang:tool_call_argument_invalid_total
 - SGLang 为各家模型实现专属 parser（[`srt/function_call/`](../sglang/python/sglang/srt/function_call/)）。
 - DSL 路径可以加约束让 tool name / 参数 100% 正确。
 - 多步 agent 在 SGLang 上 cache 命中率高，性能优势明显。
-- 监控 parse_failure_rate。
+- 在业务网关监控 tool parse / schema validation failure rate。
 
 ---
 
@@ -346,7 +344,7 @@ sglang:tool_call_argument_invalid_total
    (3) **Tool 合并**：相似 tool 合并为一个，用 `mode` 参数区分。
    (4) **DSL `select` 显式枚举**：哪怕 100 个 tool，DSL 路径用 `sgl.select(choices=[...100个])` 也能正确选（运行时跑一次 forward 算 100 个 logprob，比 free-form gen 快）；只是 tool name 长度有限制。
    (5) **降低成本**：tool description 加 `priority` 字段，常用 tool 文字精简。
-   监控 `parse_failure_rate`，> 1% 就 hierarchical。
+   监控业务侧 parse/schema failure rate，并按模型基线决定何时切换分层选择。
    </details>
 
 ---

@@ -32,12 +32,11 @@ spec:
         nvidia.com/gpu.product: NVIDIA-H100-80GB-HBM3
       containers:
       - name: sglang
-        image: lmsysorg/sglang:0.5.0
+        # 生产环境替换为已验证的不可变 tag/digest。
+        image: "lmsysorg/sglang:<validated-tag>@sha256:<digest>"
         args:
-          - python
-          - -m
-          - sglang.launch_server
-          - --model-path
+          - sglang
+          - serve
           - /models/qwen-7b
           - --host
           - "0.0.0.0"
@@ -139,12 +138,10 @@ spec:
       spec:
         containers:
         - name: sglang
-          image: lmsysorg/sglang:0.5.0
+          image: "lmsysorg/sglang:<validated-tag>@sha256:<digest>"
           args:
-            - python
-            - -m
-            - sglang.launch_server
-            - --model-path
+            - sglang
+            - serve
             - /models/deepseek-v3
             - --tp
             - "16"
@@ -160,11 +157,11 @@ spec:
       spec:
         containers:
         - name: sglang
-          image: lmsysorg/sglang:0.5.0
+          image: "lmsysorg/sglang:<validated-tag>@sha256:<digest>"
           args:
-            - python
-            - -m
-            - sglang.launch_server
+            - sglang
+            - serve
+            - /models/deepseek-v3
             - --tp
             - "16"
             - --nnodes
@@ -198,13 +195,20 @@ spec:
     spec:
       containers:
       - name: router
-        image: lmsysorg/sglang-router:latest
+        image: "lmsysorg/sgl-model-gateway:<validated-tag>@sha256:<digest>"
         args:
+          - --host
+          - 0.0.0.0
+          - --port
+          - "30000"
           - --policy
           - cache_aware
-          - --worker-urls
-          - http://sglang-7b:30000
-          - --port
+          - --service-discovery
+          - --service-discovery-namespace
+          - llm
+          - --selector
+          - app=sglang-7b
+          - --service-discovery-port
           - "30000"
         ports: [{containerPort: 30000}]
 ---
@@ -217,7 +221,10 @@ spec:
   type: LoadBalancer        # 或 ClusterIP + Ingress
 ```
 
-router 用 K8s 服务名 `sglang-7b:30000` 自动发现 worker pods。
+Model Gateway 通过 Kubernetes discovery 直接维护 Pod worker registry，cache-aware 策略才
+能选择具体 worker。Service 只暴露 gateway；其 ServiceAccount 还需对目标 namespace 的
+Pods/EndpointSlice 具备 `get/list/watch` 权限。若只把 `sglang-7b` ClusterIP 当成一个静态
+worker URL，Kubernetes 会在 gateway 之后再次负载均衡，cache-aware 选择将失去意义。
 
 ---
 
@@ -248,7 +255,8 @@ spec:
       stabilizationWindowSeconds: 300   # 5 分钟稳定才缩
 ```
 
-需要 Prometheus + Adapter 把 `sglang_num_running_reqs` 暴露给 HPA。
+需要 Prometheus + Adapter 把源指标 `sglang:num_running_reqs` 映射成 HPA 使用的
+`sglang_num_running_reqs` custom metric。
 或者用 **KEDA**（更灵活）：
 
 ```yaml
@@ -264,7 +272,7 @@ spec:
       metadata:
         serverAddress: http://prometheus:9090
         metricName: sglang_qps
-        query: sum(rate(sglang_request_total[1m])) by (deployment)
+        query: sum(rate(sglang:num_requests_total{namespace="llm",pod=~"sglang-7b-.*"}[1m]))
         threshold: "10"
 ```
 
@@ -297,14 +305,15 @@ K8s 删 Pod 流程：
 4. SIGKILL
 ```
 
-SGLang 收到 SIGTERM 会等当前请求做完，但要给够时间。
-preStop hook 加 `sleep 30` 给 Service endpoint 更新留缓冲：
+HTTP server 收到 SIGTERM 后进入退出流程；应给请求排空和子进程释放 GPU context 留够时间。
+preStop hook 只加 `sleep 30`，给 Service endpoint 更新留缓冲。当前 SGLang 没有通用的
+`POST /shutdown` 运维合同：
 
 ```yaml
 lifecycle:
   preStop:
     exec:
-      command: ["/bin/sh", "-c", "sleep 30 && curl -X POST localhost:30000/shutdown"]
+      command: ["/bin/sh", "-c", "sleep 30"]
 terminationGracePeriodSeconds: 120
 ```
 
@@ -427,7 +436,7 @@ flowchart TB
 
    <details><summary>答案</summary>
 
-   **in-flight 请求数（`sglang_num_running_reqs`）更稳**。
+   **in-flight 请求数（源指标 `sglang:num_running_reqs`，Adapter 名称 `sglang_num_running_reqs`）更稳**。
    QPS 反映流量速率，但 LLM 请求时长方差大（300ms - 30s），突发长请求会让"瞬时 QPS"短暂飙高但 server 实际能承受；HPA 误判扩容。
    in-flight 请求数 = QPS × 平均时长，是 Little's Law 的直接体现，反映 server 真实压力。`max_running_requests` 是固定上限，按 in-flight 占比扩缩最贴合。
    配置：`averageValue` 设为 max_running_requests × 0.7，触发扩容。
@@ -442,7 +451,7 @@ flowchart TB
    (1) **预留副本**：`minReplicas` 比平均需求高 20-30%，扩容只是补充而不是从零。
    (2) **预热池**：用 K8s Job 起几个 warm pool，需要时 promote 为 active。
    (3) **模型本地 SSD 预热**：DaemonSet 把模型权重 prefetch 到每节点本地 SSD（绕开 NFS / S3），加载快 5-10×。
-   (4) **减 CUDA Graph 数**：`--cuda-graph-bs "1,16,64,128"` 砍档，capture 时间从 60s → 20s。
+   (4) **减 CUDA Graph 数**：用 `--cuda-graph-bs-decode 1 16 64 128` 减少 capture 档位；启动时间改善需实测。
    (5) **容器镜像本地拉取**：用 K8s registry mirror + 节点 image cache。
    (6) **快速健康检查**：startupProbe 用 `/health`（200ms ready），readinessProbe 才用 `/health_generate`。
    实测能把 5 分钟压到 1-2 分钟可服务。

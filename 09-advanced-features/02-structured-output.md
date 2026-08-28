@@ -277,9 +277,10 @@ curl /metrics | grep grammar
 
 ```bash
 for backend in outlines xgrammar llguidance; do
-    SGLANG_GRAMMAR_BACKEND=$backend python -m sglang.bench_serving \
+    # 先分别以 --grammar-backend "$backend" 启动 server，再执行同一数据集：
+    python -m sglang.bench_serving \
         --dataset-name custom \
-        --custom-output-format json_schema \
+        --dataset-path schema-cases.jsonl \
         ...
 done
 ```

@@ -41,7 +41,7 @@ flowchart TB
         WK["Model Worker<br/>(GPU 前向)"]
         DT["DetokenizerManager<br/>(出口进程)"]
     end
-    KERN["sgl-kernel<br/>(CUDA + Rust)"]
+    KERN["sglang.kernels<br/>(AOT/JIT CUDA)"]
     ROUTER["sgl-router<br/>(Rust 路由)"]
 
     DSL --> TM
@@ -65,7 +65,7 @@ flowchart TB
 
 前端层负责把"程序里的复用结构"压成请求计划，再丢给运行时；可以用 SGLang DSL 写，也可以走 OpenAI 兼容 API（这种情况下自动退化成单请求模式，没有复用结构可以利用）。
 后端 SRT（SGLang Runtime）是三进程模型——Tokenizer / Scheduler / Detokenizer——加上 Model Worker，进程间用 ZMQ 通信，每一步都过一遍 RadixCache 找前缀复用。
-sgl-kernel 是 C++/CUDA + Rust 写的高性能算子库；sgl-router 是 Rust 写的请求路由器，部署在多副本前面，做 cache-aware 路由。
+`sglang.kernels` 是当前 Python 包内的 AOT/JIT CUDA、CPU 和平台算子集合；多副本路由由实验性 `sgl-router` 或 Rust Model Gateway 承担，负责 cache-aware 与健康检查。
 
 > 文件入口：[`sglang/python/sglang/launch_server.py:1`](../sglang/python/sglang/launch_server.py)。
 > 详细分进程的数据流见 [`01-overview/02-architecture.md`](02-architecture.md) 和 [`03-code-walkthrough/01-server-entry.md`](../03-code-walkthrough/01-server-entry.md)。
@@ -104,7 +104,7 @@ RadixAttention：所有请求的 prefix 在一棵树里
 
 策略可以做得更细——树的"边"上保留了 token 序列，LFU、LRU、引用计数等淘汰策略都好实现。
 
-代价是实现复杂得多。源码主战场：[`sglang/python/sglang/srt/mem_cache/radix_cache.py:270`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)（`class RadixCache`）。完整算法见 [`02-core-concepts/01-radix-attention.md`](../02-core-concepts/01-radix-attention.md)。
+代价是实现复杂得多。源码主战场：[`sglang/python/sglang/srt/mem_cache/radix_cache.py:303`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)（`class RadixCache`）。完整算法见 [`02-core-concepts/01-radix-attention.md`](../02-core-concepts/01-radix-attention.md)。
 
 ### 3.2 Compressed FSM：约束解码的跳跃压缩
 
@@ -116,15 +116,17 @@ SGLang 把 FSM 做了两层压缩：
 1. **节点压缩**：把状态机里"只有一种转移"的链式边折叠成一条 jump-ahead 路径——例如 `"name": "` 这串字符在 FSM 里只能一个走法，运行时可以**一次性多吐几个 token**，跳过中间逐步采样。
 2. **mask 缓存**：对状态机的每个状态预先算好 vocab mask 张量，按 LRU 缓存。
 
-效果：复杂 JSON Schema 输出能比 outlines / xgrammar 快 1.5-3×。
+效果取决于 schema 与 backend：字面量长、确定路径多时 jump-ahead 能跳过逐 token sampling；
+自由字段多时收益会缩小，且编译成本必须计入端到端延迟。当前默认 backend 是 `xgrammar`，
+Outlines 压缩 FSM 需要显式选择。
 
 源码：[`sglang/python/sglang/srt/constrained/`](../sglang/python/sglang/srt/constrained/)。
 完整算法在 [`02-core-concepts/04-compressed-fsm.md`](../02-core-concepts/04-compressed-fsm.md)。
 
 ### 3.3 Cache-aware Scheduling：调度时把"前缀命中长度"算进去
 
-vLLM 的 v1 调度器主要按 FCFS 走，带优先级覆盖。
-SGLang 不这么干——它把"这个请求能命中多少 token"做成调度权重，命中越多越靠前：
+SGLang 当前也默认 `fcfs`。当 workload 有稳定前缀复用时，可以显式选择 `lpm` 或 `dfs-weight`，
+把"这个请求能命中多少 token"纳入排序：
 
 ```
 queue:  ┌────────────────────────────────┐
@@ -216,21 +218,21 @@ result = multi_branch_qa.run(question="1+1=?")
 
 4. Scheduler 主循环：
    a. RadixCache.match_prefix() 找最长命中前缀
-      → sglang/python/sglang/srt/mem_cache/radix_cache.py:361
+      → sglang/python/sglang/srt/mem_cache/radix_cache.py:377
    b. 把请求按 cache-aware policy 排序入队
       → sglang/python/sglang/srt/managers/schedule_policy.py
    c. get_next_batch_to_run() 决定本步喂哪些请求
-      → sglang/python/sglang/srt/managers/scheduler.py:2348
+      → sglang/python/sglang/srt/managers/scheduler.py:3148
    d. run_batch() 触发 GPU 前向
-      → sglang/python/sglang/srt/managers/scheduler.py:2907
+      → sglang/python/sglang/srt/managers/scheduler.py:3806
 
 5. Model Worker 在 GPU 上跑 forward
    → sglang/python/sglang/srt/model_executor/model_runner.py
    新算的 KV 写入 RadixCache 对应 TreeNode
-   → sglang/python/sglang/srt/mem_cache/radix_cache.py:421 (insert)
+   → sglang/python/sglang/srt/mem_cache/radix_cache.py:437 (insert)
 
 6. Sampler 出 token id，回流 Scheduler
-   → sglang/python/sglang/srt/managers/scheduler.py:3084 (process_batch_result)
+   → sglang/python/sglang/srt/managers/scheduler.py:4146 (process_batch_result)
 
 7. Scheduler 转发 token id 给 DetokenizerManager
    → sglang/python/sglang/srt/managers/detokenizer_manager.py
@@ -288,7 +290,7 @@ SGLang 不是 vLLM 的 fork，它是从"程序结构 + 缓存复用"这个新角
 
    前端层：[`sglang/python/sglang/lang/`](../sglang/python/sglang/lang/)——SGLang DSL 解释器（`interpreter.py`）+ API（`api.py`）+ chat template。把 Python 程序编译为执行计划发给后端。
    后端层（SRT, SGLang Runtime）：[`sglang/python/sglang/srt/`](../sglang/python/sglang/srt/)——三进程（managers/）+ ModelRunner（model_executor/）+ RadixCache（mem_cache/）+ 各种 backend（layers/）。
-   还有 [`sgl-kernel/`](../sglang/sgl-kernel/)（C++/CUDA 算子）和 [`rust/`](../sglang/rust/)（router、tokenizer 加速）两个辅助层。
+   还有 [`python/sglang/kernels/`](../sglang/python/sglang/kernels/)（AOT/JIT 算子）和 [`rust/`](../sglang/rust/)（Rust server、gRPC 与路由）两个辅助层。
    </details>
 
 3. **RadixAttention 用 radix tree 而不是 hash 表，最大的好处是什么？代价是什么？**
@@ -296,7 +298,7 @@ SGLang 不是 vLLM 的 fork，它是从"程序结构 + 缓存复用"这个新角
    <details><summary>答案</summary>
 
    好处：**命中粒度精确到 1 token**（vLLM hash 表必须 16 token 整块命中），**天然支持分支**（fork 出的子节点共享父 KV，引用计数自动回收）。
-   代价：实现复杂得多——`match_prefix` 要做就地分裂（[`radix_cache.py:361`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)），`evict` 要处理"内部节点不能直接 evict、子全空才能"（[`radix_cache.py:561`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)）；多 TP 时 tree 还要跟着 broadcast 保持一致。
+   代价：实现复杂得多——`match_prefix` 要做就地分裂（[`radix_cache.py:377`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)），`evict` 要处理"内部节点不能直接 evict、子全空才能"（[`radix_cache.py:593`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)）；多 TP 时 tree 还要跟着 broadcast 保持一致。
    </details>
 
 4. **Cache-aware scheduling 在什么场景下相对 FCFS 收益最大？病态情况是什么？**
@@ -323,7 +325,7 @@ SGLang 不是 vLLM 的 fork，它是从"程序结构 + 缓存复用"这个新角
    `sgl.select(name, choices=[label_1, label_2, ..., label_30])`。
    原理：一次 prefill 拿到 prompt 末尾的 logits，然后对每个 choice tokenize 后算 P(choice | prompt)，挑最大的——只需 1 次完整 prefill + 一次"短 forward 扫 choices"。
    对比朴素 `gen` 自由生成再后处理：要 generate 几十个 token 直到模型说出标签名，TPOT × 几十；而且模型可能编出非法标签。`select` 在协议层杜绝错误。
-   实测 `select` 比 `gen+parse` 快 5-10×、错误率 0。
+   相比自由生成，`select` 避免生成冗余解释并把结果限制在候选集合内；具体延迟差距取决于候选长度、数量和 backend，需实测。
    </details>
 
 ---
@@ -334,7 +336,7 @@ SGLang 不是 vLLM 的 fork，它是从"程序结构 + 缓存复用"这个新角
 - **横向对比**：[`03-sglang-vs-vllm.md`](03-sglang-vs-vllm.md) — 选型时直接抄表。
 - **直接进核心算法**：[`02-core-concepts/01-radix-attention.md`](../02-core-concepts/01-radix-attention.md)。
 - **动手跑起来**：[`07-hands-on/01-setup.md`](../07-hands-on/01-setup.md)。
-- **对照 vLLM**：先看 [`vllm-learning/01-overview/01-what-is-vllm.md`](../../vllm/vllm-learning/01-overview/01-what-is-vllm.md) 再回来读 §4 那张对比表，差异会更立体。
+- **对照 vLLM**：先看 [`vllm-learning/01-overview/01-what-is-vllm.md`](https://github.com/jwzheng96/vllm-learning-book/blob/main/01-overview/01-what-is-vllm.md) 再回来读 §4 那张对比表，差异会更立体。
 
 > 上游源码起点：[`sglang/python/sglang/launch_server.py`](../sglang/python/sglang/launch_server.py)、
 > [`sglang/python/sglang/srt/managers/`](../sglang/python/sglang/srt/managers/)。

@@ -1,7 +1,7 @@
 # SGLang vs vLLM：横向对比与选型决策
 
 > **谁该读这一篇？** 已经熟悉一边、想搞清另一边、或者站在选型决策点上的工程师 / 架构师。
-> **前置阅读：** [`01-what-is-sglang.md`](01-what-is-sglang.md)。最好也对 vLLM 有印象（[`vllm-learning/01-overview/01-what-is-vllm.md`](../../vllm/vllm-learning/01-overview/01-what-is-vllm.md)）。
+> **前置阅读：** [`01-what-is-sglang.md`](01-what-is-sglang.md)。最好也对 vLLM 有印象（[`vllm-learning/01-overview/01-what-is-vllm.md`](https://github.com/jwzheng96/vllm-learning-book/blob/main/01-overview/01-what-is-vllm.md)）。
 > **耗时：** 30 分钟
 > **学完能：**
 > 1. 一张表说出两者在前缀缓存、调度、结构化输出、前端、部署成熟度上的差异；
@@ -28,7 +28,7 @@
 | 维度 | vLLM v1 | SGLang | 简短判断 |
 | --- | --- | --- | --- |
 | **前缀缓存** | Block 级 hash（默认 16 token） | Token 级 radix tree | SGLang 粒度更细，多分支天然支持 |
-| **调度策略** | FCFS + 优先级（v1 默认） | Cache-aware policy | 高复用场景 SGLang 更优 |
+| **调度策略** | FCFS + 优先级（v1 默认） | 默认 FCFS；可显式选 LPM / DFS-weight | 高前缀复用时 SGLang 可启用 cache-aware 排序 |
 | **Chunked Prefill** | 默认开（v1） | 默认开 | 打平 |
 | **Continuous Batching** | 招牌 | 也用 | 打平 |
 | **结构化输出** | xgrammar / outlines / llguidance 多后端可选 | 压缩 FSM | 复杂 schema SGLang 更快 |
@@ -36,7 +36,7 @@
 | **OpenAI 兼容 API** | 完整 | 完整（也是默认入口） | 打平 |
 | **多模态** | Llava / Qwen-VL / 视频 / 音频 | Llava / Qwen-VL / 视频 | 都还在快速演进 |
 | **量化** | FP8 / INT4 / AWQ / GPTQ / Marlin | 同 + DeepSeek FP8 优化 | 打平，SGLang 在 DeepSeek 系更专 |
-| **投机解码** | n-gram / EAGLE / Medusa / MTP | EAGLE / EAGLE-3 / 多种 draft | 打平 |
+| **投机解码** | n-gram / EAGLE / MTP 等多种 draft | EAGLE / EAGLE3 / MTP / STANDALONE / DFLASH / DSPARK / NGRAM | 两者都覆盖多种 draft 路径 |
 | **TP / PP / EP** | 全支持 | 全支持 | 打平 |
 | **P/D 分离** | 成熟（disaggregated v1） | 在推进中 | vLLM 当前更成熟 |
 | **多副本路由** | 多种第三方方案 | `sgl-router`（Rust 自带） | SGLang 自带 router 是优势 |
@@ -90,7 +90,7 @@ PagedAttention（vLLM）：
   - 命中粒度：整块（16 token）
 
 RadixAttention（SGLang）：
-  - 把 KV 切成 1 token 一槽（page_size=1 默认）
+  - 在 page_size=1 路径中把 KV 切成 1 token 一槽（实际 page size 受平台 / backend 解析影响）
   - 全局共享一棵 radix tree
   - 前缀缓存：tree 边上保存 token 序列，下钻匹配
   - 命中粒度：任意 token
@@ -108,11 +108,12 @@ RadixAttention（SGLang）：
 ## 5. 调度层：Cache-aware vs FCFS+Priority
 
 vLLM v1 默认 FCFS，但加了 `priority` 字段（每个请求可以带优先级）。
-SGLang 默认 cache-aware（按 prefix 命中长度排序，加权调度），见 [`02-core-concepts/03-cache-aware-scheduling.md`](../02-core-concepts/03-cache-aware-scheduling.md)。
+SGLang 当前也默认 `fcfs`，但可显式切到 `lpm` / `dfs-weight` 做 cache-aware 排序，
+或用 `--enable-priority-scheduling` 给 `fcfs` / `lof` 叠加业务 priority。见 [`02-core-concepts/03-cache-aware-scheduling.md`](../02-core-concepts/03-cache-aware-scheduling.md)。
 
 效果差别：
 
-| 场景 | vLLM FCFS | SGLang cache-aware |
+| 场景 | vLLM FCFS | SGLang 显式启用 cache-aware |
 | --- | --- | --- |
 | 同 system prompt 100 用户复用 | 命中靠运气（block hash 表查到才行） | 调度时显式优先命中长的，TTFT 显著低 |
 | 突发新用户 + 老用户混 | 老用户因 FCFS 排在后面 | 老用户因为命中长被插队优先 |
@@ -309,6 +310,6 @@ agent 多分支场景下，SGLang 的 `s.fork(N)` 是 vLLM 做不到的：vLLM �
 - [`05-quickstart.md`](05-quickstart.md) — 5 分钟跑通 SGLang。
 - [`02-core-concepts/01-radix-attention.md`](../02-core-concepts/01-radix-attention.md) — 算法层深入。
 - [`07-hands-on/02-benchmark-throughput.md`](../07-hands-on/02-benchmark-throughput.md) — 自己跑数字。
-- 对照阅读 → [`vllm-learning/`](../../vllm/vllm-learning/) 同名章节。
+- 对照阅读 → [`vllm-learning/`](https://github.com/jwzheng96/vllm-learning-book) 同名章节。
 
 > 上游对比：[`sglang/python/sglang/srt/`](../sglang/python/sglang/srt/) vs `vllm/v1/`。

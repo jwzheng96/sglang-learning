@@ -24,7 +24,7 @@ sglang/
 │       ├── launch_server.py
 │       ├── bench_*.py    ← 基准测试入口
 │       └── ...
-├── sgl-kernel/           ← C++/CUDA 高性能算子
+├── python/sglang/kernels/← AOT/JIT CUDA、CPU 与平台算子
 ├── rust/                 ← Rust 实现（router、tokenizer 加速等）
 ├── sgl-model-gateway/    ← 模型网关（多副本前置）
 ├── benchmark/            ← 基准脚本（不是 bench_*.py，是更宏观的 case）
@@ -49,7 +49,7 @@ sglang/
 python/sglang/
 ├── srt/                    ← 后端：本书 80% 内容
 ├── lang/                   ← 前端 DSL：第 6 章主战场
-├── launch_server.py        ← 命令行入口（python -m sglang.launch_server）
+├── launch_server.py        ← LLM server 分派与旧模块兼容入口
 ├── bench_serving.py        ← 在线吞吐基准
 ├── bench_offline_throughput.py
 ├── bench_one_batch.py      ← 单 batch 性能微基准
@@ -88,7 +88,7 @@ srt/
 ├── disaggregation/         ★ Prefill/Decode 分离
 ├── lora/                   ★ LoRA 多适配器
 ├── constrained/            ★ 受约束解码（压缩 FSM）
-├── speculative/            ★ 投机解码（EAGLE / Medusa）
+├── speculative/            ★ 投机解码（EAGLE / MTP / STANDALONE / DFLASH / DSPARK / NGRAM）
 ├── function_call/          ★ Function calling 解析
 ├── multimodal/             ★ 多模态编码器、processor
 ├── entrypoints/            ★ HTTP / gRPC / Engine 接口
@@ -132,8 +132,8 @@ srt/
 
 ```
 managers/
-├── scheduler.py                 ★★★ 3900+ 行，调度主循环
-├── tokenizer_manager.py         ★★★ TM 进程主体（2800+ 行）
+├── scheduler.py                 ★★★ 调度主循环（当前约 5,300 行）
+├── tokenizer_manager.py         ★★★ TM 进程主体（当前约 3,600 行）
 ├── detokenizer_manager.py       ★★★ Detokenizer 进程主体
 ├── schedule_batch.py            ★★ ScheduleBatch（一步的 batch 描述）
 ├── schedule_policy.py           ★★ cache-aware policy 实现
@@ -171,9 +171,10 @@ managers/
 ```
 mem_cache/
 ├── radix_cache.py               ★★★ 主流前缀缓存实现
-├── hiradix_cache.py             ★★ HiCache（CPU 镜像 + 异步 prefetch）
+├── unified_radix_cache.py        ★★ UnifiedRadixCache 统一 facade
+├── unified_cache/                ★★ 树核心、组件与 HiCache L3
 ├── memory_pool.py               ★★★ KV cache 物理存储
-├── allocator.py                 ★★ slot 分配
+├── allocator/{base,token,paged}.py ★★ slot/page 分配
 ├── base_prefix_cache.py         ← 抽象基类
 ├── chunk_cache.py               ← chunked prefill cache 模式
 ├── evict_policy.py              ← 淘汰策略接口
@@ -182,7 +183,7 @@ mem_cache/
 ├── events.py                    ← cache 事件
 ├── cpp_radix_tree/              ← C++ 加速版本
 ├── deepseek_v4_*.py             ← DeepSeek 专用压缩内存池
-├── hicache_storage.py           ← HiCache 持久化
+├── hicache_storage.py            ← HiCache storage 配置/适配
 ├── mamba_radix_cache.py         ← Mamba 专用
 ├── hi_mamba_radix_cache.py      ← Mamba + HiCache
 ├── hisparse_memory_pool.py      ← HiSparse 长上下文专用
@@ -192,7 +193,7 @@ mem_cache/
 └── base_swa_memory_pool.py      ← SWA（sliding window）专用
 ```
 
-**最常去的 3 个文件**：`radix_cache.py` / `memory_pool.py` / `allocator.py`。
+**最常去的 3 个位置**：`radix_cache.py` / `memory_pool.py` / `allocator/`。
 
 ---
 
@@ -243,10 +244,10 @@ models/
 | --- | --- |
 | 服务怎么启动的 | `launch_server.py`、`srt/entrypoints/http_server.py` |
 | 一次请求怎么进 GPU 的 | `srt/managers/tokenizer_manager.py` → `scheduler.py` → `model_executor/model_runner.py` |
-| 调度主循环 | `srt/managers/scheduler.py:event_loop_normal`（1372） |
+| 调度主循环 | `srt/managers/scheduler.py:event_loop_normal`（1759） |
 | Cache-aware 排序 | `srt/managers/schedule_policy.py` |
 | 前缀缓存数据结构 | `srt/mem_cache/radix_cache.py` |
-| KV 物理存储 | `srt/mem_cache/memory_pool.py` + `allocator.py` |
+| KV 物理存储 | `srt/mem_cache/memory_pool.py` + `allocator/` |
 | Attention kernel 选择 | `srt/layers/attention/` 下 `*_backend.py` |
 | 加新模型 | `srt/models/<name>.py` + `srt/configs/<name>.py` |
 | 加新量化方法 | `srt/layers/quantization/` |
@@ -259,9 +260,9 @@ models/
 | 环境变量有哪些 | `srt/environ.py` |
 | Tensor parallel 集合通信 | `srt/distributed/` |
 | P/D 分离 | `srt/disaggregation/` |
-| Router | `sglang/rust/` 或 `sgl-router/` |
+| Router | `experimental/sgl-router/` 或 `sgl-model-gateway/` |
 | 监控指标 | `srt/observability/` |
-| CUDA Graph | `srt/model_executor/cuda_graph_runner.py` |
+| CUDA Graph | `srt/model_executor/runner/{decode,prefill}_cuda_graph_runner.py` |
 | 前端 DSL 解释器 | `python/sglang/lang/interpreter.py` |
 | DSL API | `python/sglang/lang/api.py` |
 | 单元测试 | `python/sglang/test/`、`test/` |
@@ -270,12 +271,13 @@ models/
 
 ---
 
-## 9. `sgl-kernel/`：C++ / CUDA 算子库
+## 9. `python/sglang/kernels/`：平台算子库
 
 ```
-sgl-kernel/
-├── csrc/                ← C++ / CUDA 源码
-├── python/sgl_kernel/   ← Python 绑定
+python/sglang/kernels/
+├── aot/                 ← 预编译 C++/CUDA/Metal 算子
+├── jit/                 ← JIT C++/CUDA 算子
+├── ops/                 ← Python/Triton 算子与加载器
 ├── CMakeLists.txt
 ├── Makefile
 ├── build.sh             ← 构建脚本（独立编译）
@@ -331,7 +333,7 @@ examples/
 |`srt/disaggregation/` |3k+ |
 |`srt/constrained/` |1.5k+ |
 |`lang/` |3k+ |
-|`sgl-kernel/csrc/` |10k+（C++/CUDA）|
+|`python/sglang/kernels/` |AOT/JIT/ops（C++/CUDA/CPU）|
 
 合计 60k+ 行 Python + 10k+ 行 C++/CUDA + Rust 若干。
 你**不需要**全部读 —— 按业务/兴趣抽 1-2 个子系统精读即可。
@@ -340,7 +342,7 @@ examples/
 
 ## 13. 小结
 
-- 顶层划分：`python/sglang/srt/`（后端）+ `lang/`（前端）+ `sgl-kernel/`（CUDA）+ `rust/`（高性能 CPU 路径）。
+- 顶层划分：`python/sglang/srt/`（后端）+ `lang/`（前端）+ `python/sglang/kernels/`（算子）+ `rust/`（server、gRPC 与路由）。
 - `srt/managers/`、`srt/mem_cache/`、`srt/model_executor/`、`srt/layers/`、`srt/models/` 是日常 80% 时间所在。
 - 找代码先查 §8 的"想找 X 就去 Y"表，比 grep 更快。
 - 第一周不要试图全读源码，先抓主流程。
@@ -354,8 +356,8 @@ examples/
    <details><summary>答案</summary>
 
    [`sglang/python/sglang/srt/managers/schedule_policy.py`](../sglang/python/sglang/srt/managers/schedule_policy.py)。
-   关键类：`SchedulePolicy`（141）、`PrefillAdder`（405）；关键方法：`calc_priority`（162，按命中长度算权重）、`add_one_req`（813，把请求塞进当前 batch）。
-   策略枚举：`CacheAwarePolicy`（125）有 LPM/DFS_WEIGHT/PRIORITY 三种。
+   关键类：`SchedulePolicy`（216）、`PrefillAdder`（511）；关键方法：`calc_priority`（237，选择并应用排序）、`add_one_req`（1208，把请求塞进当前 batch）。
+   `CacheAwarePolicy`（200）只有 LPM / DFS_WEIGHT；默认 `fcfs` 属于 `CacheAgnosticPolicy`。Priority 通过独立开关叠加到 `fcfs` / `lof`，不是 cache-aware 枚举值。
    </details>
 
 2. **我想给 SGLang 加一个 Phi-4 的模型实现，新文件放哪？需要改哪些注册地方？**
@@ -390,9 +392,9 @@ examples/
 
    <details><summary>答案</summary>
 
-   **Rust**。路径：[`sglang/rust/sgl_router/`](../sglang/rust/) 或仓库根的 `sgl-router/`（取决于版本布局）。
-   选 Rust 的原因：router 要扛 50k+ QPS、做 Bloom filter 近似匹配 + 路由决策，Python 会成瓶颈。
-   Python 部分只有客户端 wrapper（`sglang serve router` 子命令调 Rust 二进制）。同样 `rust/sgl_tokenizer/` 是 Rust 加速的 tokenizer 绑定。
+   **Rust**。单模型实现位于 [`experimental/sgl-router/`](../sglang/experimental/sgl-router/)，
+   多模型/PD/gRPC 网关位于 [`sgl-model-gateway/`](../sglang/sgl-model-gateway/)。
+   cache-aware 使用 prefix/tree 或外部 KV indexer 信号；策略和 CLI 以各自 README 为准。
    </details>
 
 ---

@@ -145,7 +145,7 @@ pattern 直接编译进 FSM，速度极快。
 ## 3. Grammar Backend 切换
 
 ```bash
-python -m sglang.launch_server \
+sglang serve MODEL_PATH \
     --grammar-backend xgrammar          # 编译快、稳定
     --grammar-backend outlines          # 默认，jump-ahead 强
     --grammar-backend llguidance        # 支持 CFG

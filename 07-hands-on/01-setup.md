@@ -94,8 +94,7 @@ CUDA available: True
 ## 4. 起 server（最小化）
 
 ```bash
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2.5-7B-Instruct \
+sglang serve Qwen/Qwen2.5-7B-Instruct \
     --host 0.0.0.0 \
     --port 30000 \
     --mem-fraction-static 0.7 \
@@ -155,7 +154,7 @@ print(hi.run(name="Zoe")["reply"])
 ## 6. 看 metrics
 
 ```bash
-curl http://localhost:30000/metrics | grep -E "cache_hit|tokens_per|running_requests|e2e_request" | head
+curl http://localhost:30000/metrics | grep -E "cache_hit|prompt_tokens|generation_tokens|num_running_reqs|e2e_request" | head
 ```
 
 关键指标：
@@ -224,7 +223,7 @@ for p in WARMUP_PROMPTS:
 kill -TERM <pid>
 
 # 强制：
-pkill -9 -f sglang.launch_server     # 残留进程清理
+pkill -TERM -f 'sglang(\.launch_server| serve)'  # 残留进程清理
 ```
 
 ---

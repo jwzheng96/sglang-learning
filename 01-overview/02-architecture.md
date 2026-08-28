@@ -51,9 +51,9 @@ flowchart LR
 
 | 进程 | 入口 | 职责 |
 | --- | --- | --- |
-| #1 HTTP + Tokenizer | [`http_server.py:launch_server`](../sglang/python/sglang/srt/entrypoints/http_server.py)（2335 行附近）<br/>[`tokenizer_manager.py:223`](../sglang/python/sglang/srt/managers/tokenizer_manager.py) | HTTP 收发、tokenize、维护 in-flight 请求状态 |
-| #2 Scheduler + Worker | [`scheduler.py:run_scheduler_process`](../sglang/python/sglang/srt/managers/scheduler.py)（3837） | RadixCache、调度策略、GPU 前向（同进程内调 ModelWorker，因为 GPU 不能跨进程共享） |
-| #3 Detokenizer | [`detokenizer_manager.py:run_detokenizer_process`](../sglang/python/sglang/srt/managers/detokenizer_manager.py)（426） | token id → 字符串增量解码 |
+| #1 HTTP + Tokenizer | [`http_server.py:launch_server`](../sglang/python/sglang/srt/entrypoints/http_server.py)（2776）<br/>[`tokenizer_manager.py:394`](../sglang/python/sglang/srt/managers/tokenizer_manager.py) | HTTP 收发、tokenize、维护 in-flight 请求状态 |
+| #2 Scheduler + Worker | [`scheduler.py:run_scheduler_process`](../sglang/python/sglang/srt/managers/scheduler.py)（5254） | RadixCache、调度策略、GPU 前向（同进程内调 ModelRunner） |
+| #3 Detokenizer | [`detokenizer_manager.py:run_detokenizer_process`](../sglang/python/sglang/srt/managers/detokenizer_manager.py) | token id → 字符串增量解码 |
 
 > ⚠️ 经常被问到的混淆点：**ModelWorker 不是独立进程**。它跟 Scheduler 同进程，因为 PyTorch 的 GPU context（CUDA stream、cudnn handle 等）跨进程切换代价巨大。
 > 真正的"多 GPU"靠 TP（每个 TP rank 一个 Scheduler 进程）+ 一个共享 TokenizerManager / Detokenizer。
@@ -96,15 +96,15 @@ TokenizerManager 可以是 N 个副本（通过多 worker HTTP server），Sched
 
 | 消息 | 流向 | 来源 |
 | --- | --- | --- |
-| `TokenizedGenerateReqInput` | TM → Scheduler | [`io_struct.py:720`](../sglang/python/sglang/srt/managers/io_struct.py) |
-| `BatchTokenizedGenerateReqInput` | TM → Scheduler（批） | [`io_struct.py:814`](../sglang/python/sglang/srt/managers/io_struct.py) |
-| `BatchTokenIDOutput` | Scheduler → Detokenizer | [`io_struct.py:1083`](../sglang/python/sglang/srt/managers/io_struct.py) |
-| `BatchStrOutput` | Detokenizer → TM | [`io_struct.py:1155`](../sglang/python/sglang/srt/managers/io_struct.py) |
+| `TokenizedGenerateReqInput` | TM → Scheduler | [`io_struct.py:966`](../sglang/python/sglang/srt/managers/io_struct.py) |
+| `BatchTokenizedGenerateReqInput` | TM → Scheduler（批） | [`io_struct.py:1072`](../sglang/python/sglang/srt/managers/io_struct.py) |
+| `BatchTokenIDOutput` | Scheduler → Detokenizer | [`io_struct.py:1419`](../sglang/python/sglang/srt/managers/io_struct.py) |
+| `BatchStrOutput` | Detokenizer → TM | [`io_struct.py:1525`](../sglang/python/sglang/srt/managers/io_struct.py) |
 
 几个值得留意的设计点：
 
 流向是单向的 PUSH/PULL，不是 REQ/REP——避免任何一端慢下来反过来阻塞另一端。
-TM 收到 `BatchStrOutput` 后，按 `request_id` 找到自己维护的 `ReqState`（[`tokenizer_manager.py:142`](../sglang/python/sglang/srt/managers/tokenizer_manager.py)），把字符串塞进 asyncio Queue，HTTP 那头的协程 await 拉取。
+TM 收到 `BatchStrOutput` 后，按 `request_id` 找到自己维护的 `ReqState`（[`tokenizer_manager.py:223`](../sglang/python/sglang/srt/managers/tokenizer_manager.py)），把字符串塞进 asyncio Queue，HTTP 那头的协程 await 拉取。
 关键不变量：**每个 request_id 在 TM 里都有一份 ReqState**，从请求进来一直到结束都在；ZMQ 上的消息不带状态。
 
 ---
@@ -195,7 +195,7 @@ flowchart LR
 - 只有 rank 0 跟 TokenizerManager / Detokenizer 直接通 ZMQ。
 - 启动时 `--tp 4` 自动起 4 个 Scheduler 进程，rank 用环境变量传。
 
-代码入口：[`run_scheduler_process`](../sglang/python/sglang/srt/managers/scheduler.py)（3837 行附近），看 `tp_rank` 字段就明白。
+代码入口：[`run_scheduler_process`](../sglang/python/sglang/srt/managers/scheduler.py)（5254 行附近），看 `tp_rank` 与 `init_tp_model_worker` 就明白。
 
 > TP 的工作机制本身在 [`05-distributed/01-tensor-parallelism.md`](../05-distributed/01-tensor-parallelism.md)，本章只画拓扑。
 
@@ -205,7 +205,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    C[Client] --> R[sgl-router<br/>Rust]
+    C[Client] --> R[sgl-router / Model Gateway<br/>Rust]
     R --> N1[节点 1<br/>SGLang server]
     R --> N2[节点 2<br/>SGLang server]
     R --> N3[节点 3<br/>SGLang server]
@@ -216,10 +216,10 @@ flowchart LR
 
 **关键设计**：
 
-- Router 在前面，监听一个统一端口，做 cache-aware 路由（哪个节点对当前请求 prefix 命中最长，就路由过去）。
+- Router 在前面，监听一个统一端口，做 cache-aware 路由（使用 prefix/tree 或 KV-event indexer 信号选择更可能命中的节点）。
 - 每个节点是独立的完整 SGLang server（自带自己的 RadixCache）。
 - 节点之间**不共享 KV**（多副本独立显存）。
-- Router 是用 Rust 写的（[`sglang/rust/`](../sglang/rust/) 或 `sgl-router/`），因为它要承受高 QPS。
+- Router 现在有两条实现路径：实验性 [`experimental/sgl-router/`](../sglang/experimental/sgl-router/) 与生产化 [`sgl-model-gateway/`](../sglang/sgl-model-gateway/)，均使用 Rust；它们通过 worker 负载、KV 事件和策略注册表做路由。
 
 > Router 细节见 [`08-production-deployment/07-router.md`](../08-production-deployment/07-router.md)。
 
@@ -229,27 +229,25 @@ flowchart LR
 
 ```bash
 # 单 GPU、单节点
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2.5-7B-Instruct \
+sglang serve Qwen/Qwen2.5-7B-Instruct \
     --host 0.0.0.0 \
     --port 30000
 
 # 4 卡 TP
-python -m sglang.launch_server \
-    --model-path meta-llama/Llama-3.1-70B-Instruct \
+sglang serve meta-llama/Llama-3.1-70B-Instruct \
     --tp 4 \
     --port 30000
 
 # 加 router（多副本前）
-python -m sglang.launch_server --model-path ... --port 30001 &
-python -m sglang.launch_server --model-path ... --port 30002 &
+sglang serve MODEL_PATH --port 30001 &
+sglang serve MODEL_PATH --port 30002 &
 sglang-router --worker-urls http://localhost:30001 http://localhost:30002 --port 30000
 ```
 
 启动后这些进程的关系（用 `ps -ef | grep sglang`）：
 
 ```
-sglang.launch_server               # 主进程，起 HTTP + TM
+sglang serve（Python CLI 主进程）    # 起 HTTP + TM
   ├── scheduler_tp0                # Scheduler #1（TP rank 0）
   ├── scheduler_tp1                # TP rank 1
   ├── scheduler_tp2                # TP rank 2
@@ -313,7 +311,7 @@ sglang.launch_server               # 主进程，起 HTTP + TM
    <details><summary>答案</summary>
 
    **不共享**。每个后端 server 各有自己的 RadixCache（持有真实 KV 张量在自己 GPU 上）。
-   Router 只持有每个后端的 **cache 摘要**（Bloom filter / radix tree 摘要），用来做近似 prefix 匹配做路由决策；它**没有 KV**。
+   Router 只持有每个后端的 **cache 摘要**（prefix/tree 或 KV-event index），用来做近似 prefix 匹配做路由决策；它**没有 KV**。
    后果：同 system prompt 在 N 副本之间各算一遍（除非 router 做 sticky）。Router 用 cache-aware 路由 + sticky session 缓解，但本质 KV 不共享。想真正共享要走 KV transfer（disagg）或共享 CPU 镜像（HiCache + 共享存储），目前都不便宜。
    </details>
 

@@ -28,43 +28,46 @@ FCFS 会先跑 A（最早到），把 8000 token 的 prefill 算力消耗掉；B
 
 更聪明的策略：**先跑 B**——既不延迟 B（甚至 SLO 还好），又能让 A 和 C 错开 prefill 算力。
 
-这就是 SGLang 默认 cache-aware policy 的直觉。
+这就是 cache-aware policy 的直觉。当前 server 默认是 `fcfs`；需要通过
+`--schedule-policy lpm` 或 `--schedule-policy dfs-weight` 显式启用这类排序。
 
 ---
 
 ## 2. 策略类型
 
-源码：[`schedule_policy.py:125`](../sglang/python/sglang/srt/managers/schedule_policy.py)。
+源码：[`schedule_policy.py:200`](../sglang/python/sglang/srt/managers/schedule_policy.py)。
 
 ```python
 class CacheAwarePolicy(Enum):
     LPM = "lpm"                    # Longest Prefix Match
-    DFS_WEIGHT = "dfs-weight"      # DFS 权重排序（默认）
-    PRIORITY = "priority"          # 优先级（业务方传）
+    DFS_WEIGHT = "dfs-weight"      # DFS 权重排序
 
 class CacheAgnosticPolicy(Enum):
     FCFS = "fcfs"
     LOF = "lof"                    # Longest Output First
     RANDOM = "random"
+    ROUTING_KEY = "routing-key"
 ```
 
 - **LPM**：直接按"命中长度"降序排队。直觉但对长尾请求不友好。
 - **DFS_WEIGHT**：把所有请求映射到 RadixTree 的节点，按"同节点请求成组"先后调度，避免同 prefix 的多请求被打散。
-- **PRIORITY**：业务带 `priority` 字段时按业务给的排序，cache-aware 作为打平时的 tiebreaker。
-- **FCFS / LOF / RANDOM**：传统策略，cache-aware 关闭时用。
+- **FCFS / LOF / RANDOM / ROUTING_KEY**：不读取 RadixTree 命中长度的策略。
+- **Priority** 不是 `CacheAwarePolicy` 枚举值。用 `--enable-priority-scheduling`
+  叠加在 `fcfs` 或 `lof` 上；默认高整数 priority 先跑，也可用
+  `--schedule-low-priority-values-first` 反转方向。
 
-默认是 `DFS_WEIGHT`，因为它在多种 workload 下的平均表现最稳。
+当前默认是 `FCFS`。要利用前缀命中，应按 workload 显式选择 `lpm` 或 `dfs-weight`。
 
 ---
 
-## 3. `PrefillAdder.add_one_req`：调度的最内层（813+）
+## 3. `PrefillAdder.add_one_req`：调度的最内层（1208+）
 
-源码：[`schedule_policy.py:813`](../sglang/python/sglang/srt/managers/schedule_policy.py)。
+类定义在 [`schedule_policy.py:511`](../sglang/python/sglang/srt/managers/schedule_policy.py)，入口 `add_one_req` 在 1208 行。
 
 调用栈：
 
 ```
-Scheduler.get_next_batch_to_run        (scheduler.py:2348)
+Scheduler.get_next_batch_to_run        (scheduler.py:3148)
   └── Scheduler.get_new_batch_prefill
         └── SchedulePolicy.calc_priority         ← 算每个请求的权重
               └── match_prefix_for_req            ← 算每个请求的命中长度
@@ -110,18 +113,21 @@ def add_one_req(self, req):
 
 ---
 
-## 4. `calc_priority`：怎么算分数（162+）
+## 4. `calc_priority`：怎么排序（237+）
 
-[`schedule_policy.py:162`](../sglang/python/sglang/srt/managers/schedule_policy.py)。
+[`schedule_policy.py:237`](../sglang/python/sglang/srt/managers/schedule_policy.py)。
 
 对每个请求计算一个**权重**（数字越小越优先）：
 
 ```python
-def calc_priority(self, policy: str, waiting_queue: List[Req]):
-    if policy == "lpm":
-        # 直接按 -prefix_len 排序
-        waiting_queue.sort(key=lambda r: -r.prefix_indices.shape[0])
-    elif policy == "dfs-weight":
+def calc_priority(self, waiting_queue, running_batch=None):
+    policy = self._determine_active_policy(waiting_queue)
+    if policy == CacheAwarePolicy.LPM:
+        self._compute_prefix_matches(waiting_queue, policy)
+        self._sort_by_longest_prefix(waiting_queue, ...)
+    elif policy == CacheAwarePolicy.DFS_WEIGHT:
+        self._compute_prefix_matches(waiting_queue, policy)
+        self._sort_by_dfs_weight(waiting_queue, self.tree_cache)
         # 按 RadixTree 的 DFS 序：同 prefix 子树请求成簇
         ...
     elif policy == "priority":
@@ -230,12 +236,12 @@ cache-aware 的副作用：长 prompt 低命中请求（B）总是被排到队�
 
 ## 8. 性能监控指标
 
-| 指标 | 含义 | 健康范围 |
+| 指标 | 含义 | 如何解读 |
 | --- | --- | --- |
-| `cache_hit_rate` | 整体命中率 | > 30% 业务正常，否则 cache-aware 没意义 |
-| `waiting_queue_size` | 等待队列长度 | 持续涨 → 容量不够 |
-| `waiting_time_p99` | 队尾请求等多久 | < 1s 通常 OK |
-| `prefill_tokens_per_iter` | 每轮平均 prefill token | 接近 max_prefill_tokens 说明 budget 饱和 |
+| `cache_hit_rate` | 整体命中率 | 与 FCFS 基线、命中长度分布和 TTFT 联合比较；没有通用阈值 |
+| `sglang:num_queue_reqs` | 等待队列长度 | 持续涨 → 容量不够 |
+| `sglang:queue_time_seconds` | 请求排队时间分布 | 与 TTFT 一起看队列压力 |
+| `sglang:prompt_tokens_total` | 已处理 prompt token 计数器 | 与 scheduler 的 prefill budget 对照 |
 | `time_to_first_token_p99` | TTFT p99 | SLO 决定 |
 
 这些都在 `/metrics` 暴露，配 Grafana 看趋势。
@@ -257,9 +263,8 @@ cache-aware 的副作用：长 prompt 低命中请求（B）总是被排到队�
 ## 10. 切换策略的方法
 
 ```bash
-python -m sglang.launch_server \
-    --model-path ... \
-    --schedule-policy fcfs              # 关 cache-aware
+sglang serve MODEL_PATH \
+    --schedule-policy fcfs              # 当前默认，关 cache-aware
 # 或
     --schedule-policy lpm               # 直接 LPM
 ```
@@ -271,10 +276,10 @@ python -m sglang.launch_server \
 ## 11. 小结
 
 - Cache-aware scheduling 在等待队列里把"命中长度"作为权重，优先跑命中多的请求。
-- 默认 `dfs-weight`：把同 prefix 子树的请求成簇调度，配合 Cascade attention。
+- 默认 `fcfs`；`lpm` / `dfs-weight` 才是 cache-aware，后者把同 prefix 子树请求排到相邻位置。
 - 关键源码：[`schedule_policy.py`](../sglang/python/sglang/srt/managers/schedule_policy.py) 的 `calc_priority` 和 `PrefillAdder.add_one_req`。
 - 病态：长尾 starvation、新业务冷启动、短 prompt 全命中等。
-- 监控：`cache_hit_rate` + `waiting_queue_size` + `TTFT p99`。
+- 监控：`sglang:cache_hit_rate` + `sglang:num_queue_reqs` + TTFT p99。
 
 ---
 

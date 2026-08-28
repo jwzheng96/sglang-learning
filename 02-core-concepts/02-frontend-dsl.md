@@ -186,7 +186,7 @@ SGLang 内部维护一张 chat template 表（[`chat_template.py`](../sglang/pyt
 - 维护一个字符串"程序当前的完整 prompt"。
 - 每次 `gen` 调用时通过 backend（RuntimeEndpoint / Engine）发请求。
 
-**服务端 ReqState（[`tokenizer_manager.py:142`](../sglang/python/sglang/srt/managers/tokenizer_manager.py)）**：
+**服务端 ReqState（[`tokenizer_manager.py:223`](../sglang/python/sglang/srt/managers/tokenizer_manager.py)）**：
 
 - 每个 in-flight 请求一份。
 - 当客户端 ProgramState 调用 `gen` 时，HTTP 请求里带"上次返回的 rid"作为 continuation context。

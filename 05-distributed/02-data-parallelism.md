@@ -36,12 +36,12 @@ QPS 线性扩展（理想情况），代价是显存 N 倍（N 个副本各装�
 
 ```bash
 # 节点 1: 副本 A
-CUDA_VISIBLE_DEVICES=0,1,2,3 python -m sglang.launch_server \
-    --model-path Qwen/Qwen2.5-72B-Instruct --tp 4 --port 30001
+CUDA_VISIBLE_DEVICES=0,1,2,3 sglang serve Qwen/Qwen2.5-72B-Instruct \
+    --tp 4 --port 30001
 
 # 节点 1: 副本 B
-CUDA_VISIBLE_DEVICES=4,5,6,7 python -m sglang.launch_server \
-    --model-path Qwen/Qwen2.5-72B-Instruct --tp 4 --port 30002
+CUDA_VISIBLE_DEVICES=4,5,6,7 sglang serve Qwen/Qwen2.5-72B-Instruct \
+    --tp 4 --port 30002
 
 # Router 前置
 sglang-router --worker-urls http://localhost:30001 http://localhost:30002 --port 30000
@@ -56,7 +56,7 @@ sglang-router --worker-urls http://localhost:30001 http://localhost:30002 --port
 ### 2.2 同进程 DP（`--dp N`）
 
 ```bash
-python -m sglang.launch_server --model-path ... --dp 2 --tp 4 --port 30000
+sglang serve MODEL_PATH --dp 2 --tp 4 --port 30000
 ```
 
 特点：
@@ -71,7 +71,7 @@ python -m sglang.launch_server --model-path ... --dp 2 --tp 4 --port 30000
 
 ## 3. Router 的工作
 
-源码：[`sglang/rust/sgl_router/`](../sglang/rust/) 或 `sgl-router/`。
+源码：[`experimental/sgl-router/`](../sglang/experimental/sgl-router/) 或 [`sgl-model-gateway/`](../sglang/sgl-model-gateway/)。
 
 Router 不是简单 HTTP 反向代理，它有几个关键策略：
 
@@ -82,7 +82,7 @@ Router 不是简单 HTTP 反向代理，它有几个关键策略：
 | **Cache-aware** | 选对当前请求前缀命中最长的副本 |
 | **Sticky-session** | 同 session（多轮 chat）固定到同副本 |
 
-Cache-aware 路由实现：每副本定期上报 RadixCache 摘要（前缀树的哈希摘要），Router 用 Bloom filter / consistent hash 做近似匹配。
+Cache-aware 路由实现：每副本的 prefix/tree 或 KV event 状态被 router/indexer 用于近似匹配；真实 KV 仍留在 worker。
 
 ---
 
@@ -211,7 +211,7 @@ HPA / KEDA 按 QPS 或 GPU 利用率扩缩 worker。
    **副本内命中率低于单副本聚合 cache 的命中率**（每副本只见 1/4 流量，cache 沉淀慢）；但 router cache-aware 把同 system prompt 请求路由到同一副本后，**有效命中率可以接近单副本水平**。
    关键看 router 策略：
    - 纯 round-robin：4 副本各自见到不相关请求，命中率约 1/4。
-   - cache-aware：router 用 Bloom filter 估每副本对当前 prefix 的命中长度，把同 prefix 请求送同副本 → 命中率接近单副本水平。
+   - cache-aware：router 用 prefix/tree 或 KV-event index 估每副本对当前 prefix 的命中长度，把同 prefix 请求送同副本 → 命中率接近单副本水平。
    - sticky session by user：多轮 chat 同用户固定副本，命中率最高。
    实测开 cache-aware 后命中率比 round-robin 高 30-50%。
    </details>
@@ -220,13 +220,13 @@ HPA / KEDA 按 QPS 或 GPU 利用率扩缩 worker。
 
    <details><summary>答案</summary>
 
-   核心是 **近似 prefix 匹配**：router 不持有 RadixCache 副本，只持有每个 worker 的 cache 摘要（Bloom filter 或 radix tree 摘要）。
+   核心是 **近似 prefix 匹配**：router 不持有 RadixCache 副本，只持有每个 worker 的 prefix/tree 或 KV-event 摘要。
    流程：
    (1) 每 worker 定期上报 cache 摘要（如每秒）。
    (2) Router 收到请求，把 prompt 按 chunk hash（如每 64 token 一个 hash）。
    (3) 对每个 worker 查 hash 命中数：`hits[w] = sum(1 for h in chunks if h in worker_w.bloom)`。
    (4) 选 hits 最多的 worker；多 worker 命中相同 → 按 shortest_queue 兜底。
-   Bloom filter 有 false positive，所以是"近似"——但实际效果接近精确。Rust 实现见 [`sglang/rust/sgl_router/`](../sglang/rust/)。
+   prefix/tree 摘要有更新延迟，所以是"近似"。Rust 实现见 [`experimental/sgl-router/`](../sglang/experimental/sgl-router/) 和 [`sgl-model-gateway/`](../sglang/sgl-model-gateway/)。
    </details>
 
 4. **我需要 200 QPS、单副本 max_running_requests=64、平均请求 1.5s，副本数？**
@@ -259,6 +259,6 @@ HPA / KEDA 按 QPS 或 GPU 利用率扩缩 worker。
 - [`03-expert-parallelism.md`](03-expert-parallelism.md) — MoE 模型 EP 切分。
 - [`08-production-deployment/07-router.md`](../08-production-deployment/07-router.md) — Router 细节。
 - [`08-production-deployment/04-slo.md`](../08-production-deployment/04-slo.md) — 容量规划。
-- 源码：[`srt/managers/data_parallel_controller.py`](../sglang/python/sglang/srt/managers/data_parallel_controller.py)、[`rust/sgl_router/`](../sglang/rust/)。
+- 源码：[`srt/managers/data_parallel_controller.py`](../sglang/python/sglang/srt/managers/data_parallel_controller.py)、[`experimental/sgl-router/`](../sglang/experimental/sgl-router/)。
 
 > 上游源码：[`sglang/python/sglang/srt/managers/data_parallel_controller.py`](../sglang/python/sglang/srt/managers/data_parallel_controller.py)。

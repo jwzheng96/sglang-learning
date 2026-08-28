@@ -324,7 +324,7 @@ SGLang 有 `batch_invariant_ops`（[`srt/batch_invariant_ops/`](../sglang/python
 
    原因：attention kernel 在不同 batch size 下走不同代码路径（kernel autotune、tile 大小、tensor core 选择），浮点累加顺序不同，每层引入微小 numerical noise，几层后被放大成 logits 差异，sampler 在 boundary 处选不同 token。
    解决：
-   (1) **`--enable-batch-invariant-ops`** ([`srt/batch_invariant_ops/`](../sglang/python/sglang/srt/batch_invariant_ops/))：强制 attention / matmul 走 batch-invariant 路径，相同输入不同 batch 数值完全一致。代价：throughput 降 5-15%。
+   (1) **`--enable-deterministic-inference`**（[`srt/batch_invariant_ops/`](../sglang/python/sglang/srt/batch_invariant_ops/)）：启用 batch-invariant 实现；能否做到跨硬件/版本 byte-exact 仍需回归测试，性能代价也必须按 workload 测量。
    (2) **更高精度**：FP32 算 attention 噪声小，但成本高。
    (3) **业务侧容忍**：很多场景"近似一致"足够（chat 不需要 byte-exact），不强求。
    什么时候必须 deterministic：RL 训练、回归测试、合规审计。生产服务通常不需要。

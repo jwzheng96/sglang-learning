@@ -4,8 +4,8 @@
 > **前置阅读：** [`03-scheduler.md`](03-scheduler.md)、[`02-core-concepts/05-token-attention.md`](../02-core-concepts/05-token-attention.md)。
 > **耗时：** 50 分钟
 > **学完能：**
-> 1. 在 3500+ 行的 `model_runner.py` 里快速定位主线；
-> 2. 区分 `forward_extend`（prefill）/ `forward_decode` / `forward_idle` 三条路径；
+> 1. 在 2100+ 行的 `model_runner.py` 和拆出的 `model_runner_components/`、`runner/` 中快速定位主线；
+> 2. 理解 `ModelRunner.forward` 如何在 decode/prefill CUDA Graph 与 eager runner 之间分派；
 > 3. 知道 `ForwardBatch` 这个 dataclass 在调度和执行之间起的桥梁作用；
 > 4. 解释 CUDA Graph 在哪一步被捕获和回放；
 > 5. 看到一个 forward 时延问题能在源码里定位到瓶颈位置。
@@ -18,18 +18,18 @@
 Scheduler.run_batch
    └── self.model_worker.forward_batch_generation(batch)
           └── ModelRunner.forward(forward_batch)        ← 本章主角
-                ├── forward_extend(...)
-                ├── forward_decode(...)
-                └── forward_idle(...)
+                ├── decode_cuda_graph_runner.execute(...)
+                ├── prefill_cuda_graph_runner.execute(...)
+                └── eager_runner.execute(...)
 ```
 
-源码：[`model_runner.py`](../sglang/python/sglang/srt/model_executor/model_runner.py)（3570 行）。
+源码：[`model_runner.py`](../sglang/python/sglang/srt/model_executor/model_runner.py)（当前约 2200 行；加载、graph 配置和权重更新等职责已拆到 components）。
 
 ---
 
 ## 2. 关键数据结构：`ForwardBatch`
 
-源码：[`forward_batch_info.py:274`](../sglang/python/sglang/srt/model_executor/forward_batch_info.py)。
+源码：[`forward_batch_info.py:394`](../sglang/python/sglang/srt/model_executor/forward_batch_info.py)。
 
 ```python
 class ForwardBatch:
@@ -48,14 +48,19 @@ class ForwardBatch:
 
 每个 Scheduler 决策一步产出一个 `ForwardBatch`。**它是 Scheduler 和 ModelRunner 的唯一接口**。
 
-`ForwardMode` 三种：
+`ForwardMode` 不止三种。常见值包括：
 
 ```python
 class ForwardMode(IntEnum):
-    PREFILL = 1
-    EXTEND  = 2      # 等同 prefill（变种）
-    DECODE  = 3
-    IDLE    = 4
+    EXTEND = ...          # 首次或分块 prefill
+    DECODE = ...          # 每请求一个 token
+    MIXED = ...           # chunked prefill 中混合两者
+    IDLE = ...
+    TARGET_VERIFY = ...   # speculative decoding verify
+    DRAFT_EXTEND_V2 = ...
+    PREBUILT = ...        # disaggregated decode
+    SPLIT_PREFILL = ...
+    DLLM_EXTEND = ...
     ...
 ```
 
@@ -63,49 +68,45 @@ class ForwardMode(IntEnum):
 
 ---
 
-## 3. ModelRunner.__init__（341+）
+## 3. 初始化分层（`ModelRunner.__init__` 311+）
 
-主要工作（简化）：
+现在不是在一个 `__init__` 里顺序完成全部初始化。`__init__` 先配置 device、
+distributed、stream 等基础状态，再调用 `initialize`（[`model_runner.py:643`](../sglang/python/sglang/srt/model_executor/model_runner.py)）加载模型和准备 MoE/LoRA；Scheduler 随后按顺序调用 memory pool、attention backend 和 CUDA Graph：
 
 ```python
-def __init__(self, server_args, ...):
-    self.load_model()                      # 1. 加载权重（1236）
-    self.init_attention_backend()          # 2. 选 attention backend
-    self.init_lora()                       # 3. LoRA
-    self.init_token_to_kv_pool()           # 4. KV cache 容器
-    self.init_req_to_token_pool()          # 5. 请求 → token 映射
-    self.init_sampler()                    # 6. 采样器
-    if cuda_graph_enabled:
-        self.init_cuda_graphs()             # 7. 录 CUDA Graph
+def initialize(self):
+    self.load_model()
+    prepare_moe_topk(...)
+    self.maybe_init_lora_manager()
+    self.configure_kv_cache_dtype()
+
+# Scheduler.init_model_worker / init_memory_pools / init_all_*
+self.tp_worker.alloc_memory_pool()
+self.tp_worker.init_attention_backends()
+self.tp_worker.init_cuda_graphs()
 ```
 
-7 步初始化。**最耗时的是 1（load_model）和 7（capture cuda graphs）**。
+这个顺序保证 graph 捕获时 KV pool、attention metadata 和可选 draft worker 都已就绪。
+**最耗时的仍是 `load_model` 和 CUDA Graph capture。**
 
 ---
 
-## 4. `load_model`（1236+）
+## 4. `load_model`（1113+）
 
-源码：[`model_runner.py:1236`](../sglang/python/sglang/srt/model_executor/model_runner.py)。
+源码：[`model_runner.py:1113`](../sglang/python/sglang/srt/model_executor/model_runner.py)。
 
 简化：
 
 ```python
 def load_model(self):
-    # 1) 根据 model_config 找对应模型类
-    model_cls = get_model_architecture(self.model_config)  # 在 srt/models/ 里
-
-    # 2) 实例化（先在 meta device 上，省显存）
-    with init_empty_weights():
-        self.model = model_cls(config=self.model_config, ...)
-
-    # 3) 把权重逐层 load 到 GPU
-    if self.server_args.load_format == "auto":
-        load_safetensors_weights(self.model, self.model_path)
-    else:
-        ...
-
-    # 4) post-process: tie weights, init RoPE, ...
-    self.model.post_init()
+    self.load_config = build_load_config(...)
+    maybe_enable_ipc_weight_cache(load_config=self.load_config, ...)
+    self.model = load_model_with_memory_saver(
+        model_config=self.model_config,
+        load_config=self.load_config,
+        ...,
+    )
+    dist_barrier_after_load(...)
 ```
 
 `srt/models/<name>.py` 里每个模型都遵循同样的接口：
@@ -115,98 +116,93 @@ def load_model(self):
 
 要加新模型就写一个 `<name>.py`，在 [`model_loader/`](../sglang/python/sglang/srt/model_loader/) 注册。
 
+### 4.1 已驻留权重如何影响 KV 容量
+
+普通加载先记录模型加载前的空闲显存，再根据加载后的剩余量计算 KV pool。IPC
+weight cache、startup preload 或 speculative worker 可能在这次采样前就让权重驻留
+设备；若仍把它们当作“加载前就不存在的占用”，会高估可供 KV cache 使用的显存。
+
+`ModelRunner.preloaded_weights_bytes` 从 loader 取得已驻留字节数，
+`account_preloaded_weights()` 将其加回 `pre_model_load_memory`，再交给 KV cache
+configurator。零值保持原路径，非法的负数或非整数会直接报错。这里修正的是容量
+核算基线，不会重复分配或复制权重。源码：
+[`model_runner.py:847`](../sglang/python/sglang/srt/model_executor/model_runner.py)。
+
 ---
 
-## 5. 主路径：`forward`（3183+）
+## 5. 主路径：`forward`（1563+）
 
 ```python
-def forward(self, forward_batch: ForwardBatch, ...):
-    self.attn_backend.init_forward_metadata(forward_batch)   # 预算 attention 元数据
-
-    if forward_batch.forward_mode == ForwardMode.DECODE:
-        return self.forward_decode(forward_batch)
-    elif forward_batch.forward_mode == ForwardMode.IDLE:
-        return self.forward_idle(forward_batch)
-    elif forward_batch.forward_mode.is_extend():
-        return self.forward_extend(forward_batch)
-    else:
-        raise ValueError(...)
+def forward(self, forward_batch, ...):
+    # 统一入口：观测、上下文和最终执行都在这里协调。
+    return self._forward_raw(forward_batch, ...)
 ```
 
-三个 forward 子方法对应三种执行模式。下面分别看。
+真正的分派在 `_forward_raw`：它先检查当前 mode 和静态 shape 是否允许
+decode graph；否则准备 DP/attention batch，再尝试 prefill graph，最后由
+`EagerRunner.execute` 处理 decode、extend、mixed、idle 及特殊模式。
 
 ---
 
-## 6. `forward_extend`（prefill）（3057+）
+## 6. Prefill 与 eager 路径
 
-源码：[`model_runner.py:3057`](../sglang/python/sglang/srt/model_executor/model_runner.py)。
+源码：[`model_runner.py:1563`](../sglang/python/sglang/srt/model_executor/model_runner.py)。
 
 简化伪代码：
 
 ```python
-def forward_extend(self, forward_batch):
-    # 不走 CUDA Graph（prompt 长度可变）
-    with torch.no_grad():
-        hidden_states = self.model.forward(
-            forward_batch.input_ids,
-            forward_batch.positions,
-            forward_batch,             # attention backend 用
-        )
-        # 取每个请求最后一个 token 的 hidden state，算 logits
-        last_token_hs = self.extract_last_token_hidden(hidden_states, forward_batch)
-        logits = self.model.compute_logits(last_token_hs)
-        next_tokens = self.sampler.sample(logits, forward_batch.sampling_info)
-
-    return ModelRunnerOutput(
-        next_token_ids=next_tokens,
-        # ... logprobs, embeddings 等可选
-    )
+def _forward_raw(self, forward_batch, ...):
+    if forward_batch.forward_mode.is_split_prefill():
+        return self.forward_split_prefill(...)
+    if self.prefill_cuda_graph_runner.can_run_graph(forward_batch):
+        return self.prefill_cuda_graph_runner.execute(forward_batch, ...)
+    return self.eager_runner.execute(forward_batch, ...)
 ```
 
 要点：
 
-- **不开 CUDA Graph**：因为 prompt 长度每次不同，graph 捕获代价不划算。
+- 普通 extend 走 `EagerRunner`；固定形状且满足约束的 extend/target verify
+  可以走 `prefill_cuda_graph_runner`（piecewise prefill graph）。
 - **算最后一个 token 的 logits**：prefill 阶段我们只关心"prompt 末尾下一步该出啥 token"，不算中间 token 的 logits。
 - attention backend 已经在 `init_forward_metadata` 里建好 wrapper（FlashInfer 模式下 wrapper 对每个请求建索引）。
 
 ---
 
-## 7. `forward_decode`（3008+）
+## 7. Decode CUDA Graph
 
 ```python
-def forward_decode(self, forward_batch):
-    if cuda_graph_can_replay(forward_batch):
-        return self.cuda_graph_runner.replay(forward_batch)   # ★ 走 graph
-    else:
-        # 回退到非 graph 路径（batch size 没匹配的 graph）
-        with torch.no_grad():
-            hidden = self.model.forward(...)
-            logits = self.model.compute_logits(hidden)
-            next_tokens = self.sampler.sample(logits, ...)
-        return ModelRunnerOutput(next_token_ids=next_tokens)
+can_run_graph = (
+    forward_batch.forward_mode.is_cuda_graph()
+    and self.decode_cuda_graph_runner is not None
+    and self.decode_cuda_graph_runner.can_run_graph(forward_batch)
+)
+if can_run_graph:
+    ret = self.decode_cuda_graph_runner.execute(forward_batch, ...)
+else:
+    ret = self.eager_runner.execute(forward_batch, ...)
 ```
 
-**Decode 永远是 1 token / 请求**，batch shape 高度规整 → CUDA Graph 收益巨大。
-`cuda_graph_runner.replay` 只是把预先录好的 graph 提交给 stream，比正常 forward 省 30-50% 时延。
+Decode 通常是每请求一个 token，形状规整，因而最容易命中 graph；但
+`TARGET_VERIFY`、`IDLE` 和部分特殊 mode 也被标记为可捕获，最终是否命中仍由
+runner 的 shape/状态检查决定。`execute` 会准备静态 buffer 并 replay 已捕获的图。
+
+adaptive speculative decoding 会在运行时切换 draft steps。共享 logits buffer 不能只按
+启动时那一个 steps 值分配；`max_decode_logits_rows`（[`model_runner.py:824`](../sglang/python/sglang/srt/model_executor/model_runner.py)）会遍历 adaptive config 中所有候选档位，取最大的 `capture_bs × tokens_per_req`，避免切到更大档位时越界或启动崩溃。
 
 ---
 
-## 8. `forward_idle`（3125+）
+## 8. Idle 与特殊模式
 
-```python
-def forward_idle(self, forward_batch):
-    # 没有真请求，但要让 CUDA stream 不空转（保持 metric 节奏）
-    ...
-    return ModelRunnerOutput(...)
-```
-
-罕用，主要在 disaggregated 模式下让 worker 保持就绪。
+`IDLE`、`TARGET_VERIFY`、`DRAFT_EXTEND_V2`、`PREBUILT`、`SPLIT_PREFILL`
+等状态由 `ForwardMode` 的谓词方法描述。idle batch 主要服务 DP/并行协同，
+而不是一个独立的 `forward_idle` API；实际执行仍由 graph runner 或
+`EagerRunner` 选择。
 
 ---
 
 ## 9. CUDA Graph 捕获
 
-源码：[`cuda_graph_runner.py`](../sglang/python/sglang/srt/model_executor/cuda_graph_runner.py)（800+ 行）。
+源码：[`runner/decode_cuda_graph_runner.py`](../sglang/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py) 与 [`model_runner_components/cuda_graph_setup.py`](../sglang/python/sglang/srt/model_executor/model_runner_components/cuda_graph_setup.py)。
 
 启动时 `init_cuda_graphs`：
 
@@ -214,18 +210,15 @@ def forward_idle(self, forward_batch):
 def init_cuda_graphs(self):
     # 给一组常见 batch size 都录一份 graph
     capture_batch_sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256]   # 可配
-    for bs in capture_batch_sizes:
-        dummy_batch = make_dummy_decode_batch(bs)
-        with torch.cuda.graph(graph) as g:
-            self.model.forward(dummy_batch.input_ids, ...)
-        self.cuda_graph_pool[bs] = g
+    self.decode_cuda_graph_runner.capture()
 ```
 
-运行时 `cuda_graph_can_replay` 检查：
+运行时 `decode_cuda_graph_runner.can_run_graph` 检查：
 
 - batch size 是否在 pool 里。
 - attention backend 元数据是否兼容（FlashInfer 要 page table 形状一致）。
-- 不能有 prefill 请求（CUDA Graph 不支持变长输入）。
+- decode graph 只接受其 runner 支持的 mode/shape；prefill 由独立的
+  `prefill_cuda_graph_runner` 判断，普通变长 extend 通常回退 eager。
 
 不匹配就 fallback 到普通 forward。
 
@@ -283,7 +276,10 @@ PR 历史里有大量"add support for X model"，照抄即可。
 
 ---
 
-## 13. 权重热更新（1598+）
+## 13. 权重热更新（`WeightUpdater`）
+
+`ModelRunner.init_weight_updater` 注入模型 getter、字段更新回调和 graph 重捕获回调；
+四条实现已集中到 [`weight_updater.py:55`](../sglang/python/sglang/srt/model_executor/model_runner_components/weight_updater.py)，不是 `ModelRunner` 自身的方法：
 
 ```python
 def update_weights_from_disk(self, recv_req):
@@ -314,16 +310,15 @@ def update_weights_from_ipc(self, recv_req):
 
 | 内容 | 文件:行 |
 | --- | --- |
-| 类定义 | [`model_runner.py:338`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
-| `__init__` | [`model_runner.py:341`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
-| `load_model` | [`model_runner.py:1236`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
-| `forward` 入口 | [`model_runner.py:3183`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
-| `forward_extend` | [`model_runner.py:3057`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
-| `forward_decode` | [`model_runner.py:3008`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
-| `forward_idle` | [`model_runner.py:3125`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
-| `ForwardBatch` | [`forward_batch_info.py:274`](../sglang/python/sglang/srt/model_executor/forward_batch_info.py) |
-| `ForwardMode` | [`forward_batch_info.py:75`](../sglang/python/sglang/srt/model_executor/forward_batch_info.py) |
-| CUDA Graph runner | [`cuda_graph_runner.py`](../sglang/python/sglang/srt/model_executor/cuda_graph_runner.py) |
+| 类定义 | [`model_runner.py:291`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
+| `__init__` | [`model_runner.py:311`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
+| `initialize` | [`model_runner.py:643`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
+| `load_model` | [`model_runner.py:1113`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
+| `forward` 入口 | [`model_runner.py:1563`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
+| `forward_split_prefill` | [`model_runner.py:1541`](../sglang/python/sglang/srt/model_executor/model_runner.py) |
+| `ForwardBatch` | [`forward_batch_info.py:394`](../sglang/python/sglang/srt/model_executor/forward_batch_info.py) |
+| `ForwardMode` | [`forward_batch_info.py:104`](../sglang/python/sglang/srt/model_executor/forward_batch_info.py) |
+| CUDA Graph runner | [`runner/decode_cuda_graph_runner.py`](../sglang/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py)、[`runner/prefill_cuda_graph_runner.py`](../sglang/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py) |
 | 模型注册 | [`model_loader/`](../sglang/python/sglang/srt/model_loader/) |
 
 ---
@@ -331,7 +326,7 @@ def update_weights_from_ipc(self, recv_req):
 ## 15. 小结
 
 - ModelRunner 是 Scheduler 和 GPU 之间的薄包装层，主入口 `forward` 按 mode 分派。
-- `forward_extend` 跑 prefill（不用 CUDA Graph）；`forward_decode` 跑 decode（默认走 CUDA Graph）；`forward_idle` 是空跑。
+- `forward` 是统一入口；`_forward_raw` 按 mode 和 shape 在 decode graph、prefill graph、split prefill 与 `EagerRunner` 之间选择。
 - `ForwardBatch` 是接口，包含 input_ids、KV pool 引用、attention backend、采样信息等。
 - CUDA Graph 在启动时按多个 batch size 预捕获，运行时 replay。
 - 加新模型只动 `srt/models/` 和 `model_loader/` 注册。
@@ -340,20 +335,18 @@ def update_weights_from_ipc(self, recv_req):
 
 ## 16. 自检
 
-1. **`forward_extend` 为何不开 CUDA Graph？什么场景下 prefill 也用 graph？**
+1. **prefill 何时能用 CUDA Graph？**
 
    <details><summary>答案</summary>
 
-   原因：CUDA Graph 录制时记录张量地址 + 形状，replay 时形状必须**完全一致**。Prefill 每请求的 prompt 长度不同，input_ids shape 每次变化，没法用同一张 graph。
-   场景：**固定 chunked prefill chunk size** 时可以——所有 prefill chunk 都是相同 token 数（如 4096），形状一致可 capture。SGLang 的 `piecewise_cuda_graph_runner.py` 就是干这件事，对长 prompt 业务能给 prefill 也加上 graph 加速。
+   CUDA Graph 要求静态 buffer 与形状满足 runner 约束。普通 prompt 长度变化时通常走 eager；固定 chunk、满足 piecewise runner 条件的 extend 或 target verify 才会走 prefill graph。
    </details>
 
 2. **CUDA Graph 在哪个 batch size 下命中？哪种情况会 fallback？**
 
    <details><summary>答案</summary>
 
-   命中条件（[`cuda_graph_runner.py:replay`](../sglang/python/sglang/srt/model_executor/cuda_graph_runner.py)）：(a) 纯 decode batch（forward_mode == DECODE）；(b) batch_size 在 `graph_pool` 里有匹配（默认 1,2,4,8,...,max_running_requests）；(c) attention backend 元数据兼容（FlashInfer page table 行数不爆）；(d) 无 LoRA adapter 切换、无 spec draft tree 形状变化。
-   Fallback 触发：含 prefill 请求、batch 含未 capture 过的 LoRA、spec decoding tree 形状变、grammar mask 切换状态。
+   命中条件由 `decode_cuda_graph_runner.can_run_graph` 和 `ForwardMode.is_cuda_graph()` 共同决定，并要求 batch size、attention 元数据以及 LoRA/spec 等动态状态满足 runner 约束。否则回退到 eager。
    Padding 机制：实际 batch=5，没 5 的 graph，会 padding 到 8 跑（算 3 个 dummy），比 fallback 到 eager 仍快。
    </details>
 
@@ -361,12 +354,12 @@ def update_weights_from_ipc(self, recv_req):
 
    <details><summary>答案</summary>
 
-   [`forward_batch_info.py:75`](../sglang/python/sglang/srt/model_executor/forward_batch_info.py) `ForwardMode`：
+   [`forward_batch_info.py:104`](../sglang/python/sglang/srt/model_executor/forward_batch_info.py) `ForwardMode`：
    - `PREFILL` / `EXTEND`：一次喂 N>1 个新 token（首次 prompt 或 chunked prefill 续片）；
    - `DECODE`：每请求 1 token 的 decode 步；
    - `IDLE`：无真实请求时的空跑（保持 CUDA stream 节奏、metric 周期不断）；
    - 其它特殊态：`MIXED`（同 batch prefill+decode）、`SPLIT_PREFILL`（长 prompt 切片）、`DLLM` 模式等。
-   `forward()` 入口（`model_runner.py:3183`）按 mode 分派到 `forward_extend` / `forward_decode` / `forward_idle`。
+   `forward()` 入口（`model_runner.py:1563`）按 mode 分派，并覆盖 `EXTEND`、`DECODE`、`MIXED`、`TARGET_VERIFY`、`DRAFT_EXTEND_V2`、`PREBUILT`、`SPLIT_PREFILL`、`DLLM_EXTEND` 等状态。
    </details>
 
 4. **加新模型 PR 需要改哪些文件？**
@@ -387,7 +380,7 @@ def update_weights_from_ipc(self, recv_req):
    <details><summary>答案</summary>
 
    按优先级：
-   (a) **`cuda_graph_fallback_count`**：fallback 多 → 形状不规则（LoRA / spec / prefill 占比），graph 没用上。
+   (a) **`sglang:cuda_graph_passes_total` 的 `decode_none`/`prefill_none`**：eager 比例高 → 形状不规则（LoRA / spec / prefill 占比），graph 没用上。
    (b) **`batch_size` 分布**：是不是经常落在 graph capture 列表的"洞"里 → padding 浪费或 fallback。
    (c) **attention backend 选择**：日志看是不是 fallback 到 Triton（FlashInfer plan 失败）。
    (d) **nvidia-smi util / SM occupancy**：util 100% 但 token/s 没涨 → 算力外的瓶颈（NCCL / 内存带宽）。

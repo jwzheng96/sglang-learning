@@ -58,8 +58,7 @@ Punica / S-LoRA 解法：
 ## 3. SGLang 启用 LoRA
 
 ```bash
-python -m sglang.launch_server \
-    --model-path meta-llama/Llama-3.1-70B-Instruct \
+sglang serve meta-llama/Llama-3.1-70B-Instruct \
     --lora-paths adapter1=/path/a1 adapter2=/path/a2 \
     --max-loras-per-batch 4 \
     --tp 4
@@ -186,16 +185,14 @@ LoRA 只影响 LM weight，不影响：
 ## 11. 监控
 
 ```
-sglang:lora_active_count                 # 当前加载 adapter 数
-sglang:lora_cache_hit_rate
-sglang:lora_swap_count                   # adapter swap 频率
-sglang:lora_per_request_overhead_ms      # LoRA 给请求加的额外延迟
+sglang:lora_pool_slots_used              # GPU 中已占用 adapter slot
+sglang:lora_pool_slots_total             # adapter slot 总量
+sglang:lora_pool_utilization             # used / total
 ```
 
-健康：
-
-- swap_count < 1 / 分钟（adapter 稳定）。
-- per_request_overhead < 2 ms。
+这些指标只在启用 LoRA 时注册。当前内建 collector 不暴露通用的 LoRA cache hit、swap
+次数或 per-request overhead；若业务需要，应在 adapter 管理层记录 load/evict 事件，并用
+同模型、同 batch 的无 LoRA 基线计算延迟差，不能查询不存在的指标。
 
 ---
 
@@ -253,7 +250,7 @@ sglang:lora_per_request_overhead_ms      # LoRA 给请求加的额外延迟
    对策：
    - **限制并发 adapter 数**：`--max-loras-per-batch 4` 让 graph 可枚举的组合可控。
    - **Router stick by adapter**：同 adapter 请求路由同副本，让一个副本的 batch 主要是一种 adapter。
-   - 接受 TPOT 涨 10-20% 是用 LoRA 的固定成本。
+   - 用无 LoRA 基线量化 TPOT 成本；增幅随 rank、并发 adapter 组合和 backend 变化。
    </details>
 
 3. **不同 adapter 能不能共享 RadixCache？为什么？**
@@ -262,7 +259,7 @@ sglang:lora_per_request_overhead_ms      # LoRA 给请求加的额外延迟
 
    **不能**。adapter 改变 LM 权重 → 同 token 序列的 attention output 不同 → KV 数值不同。
    如果共享：adapter A 算的 KV 被 adapter B 复用 → adapter B 的输出错误，模型胡说。
-   实现：RadixCache 用 `RadixKey.extra_key = lora_id` 强制不同 adapter 走独立子树（[`radix_cache.py:66`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)）。
+   实现：RadixCache 用 `RadixKey.extra_key = lora_id` 强制不同 adapter 走独立子树（[`radix_cache.py:59`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)）。
    代价：N 个 adapter 各自独立 cache，命中率从 60% × 1 → 60% × 1/N（每 adapter 流量摊薄）。
    对策：(a) 业务用 few-shot prompt 而不是 LoRA 实现差异化；(b) LoRA 部署只对真需要差异化推理逻辑的业务；(c) router sticky 把同 adapter 流量集中，让单 adapter cache 沉淀。
    </details>
@@ -272,14 +269,14 @@ sglang:lora_per_request_overhead_ms      # LoRA 给请求加的额外延迟
    <details><summary>答案</summary>
 
    多瓶颈叠加：
-   (1) **adapter cache 容量**：默认 GPU 上只装最热 N 个 adapter（如 8）；100 个轮换 → `lora_swap_count` 高。
-   (2) **CUDA Graph fallback**：100 个 adapter 排列组合无法枚举，几乎所有 decode batch fallback。
+   (1) **adapter pool 容量**：比较 `sglang:lora_pool_slots_used` 与 `sglang:lora_pool_slots_total`；大量 adapter 轮换会引发 load/evict churn，事件需从日志或业务层记录。
+   (2) **CUDA Graph 路径**：用 `sglang:cuda_graph_passes_total{mode="decode_none"}` 比例验证，而不是假定 adapter 数一多就必然 fallback。
    (3) **RadixCache 命中率**：100 个独立 cache 子树，每个流量 = 总流量 / 100，sustainability 差。
    (4) **HBM 带宽**：100 个 adapter 的 A/B 矩阵交替访问，L2 cache 抖动。
    解决：
    - 业务侧合并：100 个 → 5-10 个核心 adapter + prompt 模板差异化处理长尾。
    - Router 严格 sticky by adapter_id，让单副本只装少数 adapter。
-   - 接受 100 adapter 场景吞吐降 30-50%；预算上算账。
+   - 用真实 adapter 热度分布压测吞吐与尾延迟，再做容量预算，不套用固定 30-50% 降幅。
    </details>
 
 5. **多语言场景 LoRA vs prompt engineering 怎么选？**

@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-A Chinese-language learning manual for the **SGLang** LLM inference engine, written for engineers preparing for inference-related roles, evaluating engines, or contributing upstream. The repo is **a book made of Markdown**, plus build scripts that emit HTML / PDF / EPUB. There is no application code here — `sglang/` is a pinned git submodule that exists **only so chapters can cite source with `file_path:line_number`**, not to be built or modified.
+A Chinese-language learning manual for the **SGLang** LLM inference engine, written for engineers preparing for inference-related roles, evaluating engines, or contributing upstream. The repo is **a book made of Markdown**, plus build scripts that emit HTML / PDF / EPUB. The `sglang/` git submodule is a source reference and version baseline for the chapters; it is not built by this repository.
 
-Sister project: `../vllm/vllm-learning` (same chapter template; chapters are written to be read side-by-side).
+Sister project: `https://github.com/jwzheng96/vllm-learning-book` (same chapter template; chapters are written to be read side-by-side).
 
 ## Build & deploy commands
 
@@ -23,8 +23,8 @@ First-time clone must pull the submodule: `git submodule update --init --recursi
 ## Hard rules
 
 - **Markdown is the only source of truth.** `_site/` and `sglang-learning-html/` are build outputs and are gitignored — never commit them. CI rebuilds on every push; committed HTML will conflict.
-- **Never edit files under `sglang/`.** It's a submodule pinned to commit `ed85bcf8c3639c20b7fd2970b607353db5c3abfa` (`gateway-v0.3.1-4559-ged85bcf8c`, 2026-05). Chapters reference exact line numbers from that commit; bumping the submodule will rot every `file_path:line_number` citation in the book.
-- **The two build scripts have a section-list drift.** `build_html.py` uses `06-frontend-language`; `build_pdf_epub.py` still lists `06-interview` (legacy from when Part VI was different). If you touch either, keep them in sync or the PDF will silently skip Part VI.
+- **Keep source and citations synchronized.** The submodule is pinned to commit `024a7a1031fd7d789076f90e203e3a51b9656cb3` (2026-08-27). When the pin changes, update every affected `file_path:line_number` citation and the README badge/map in the same change.
+- **Keep the build scripts in sync.** `build_html.py` and `build_pdf_epub.py` must list the same nine section directories or the PDF will silently skip a part.
 
 ## Content architecture
 
@@ -69,7 +69,7 @@ Reference samples to copy from: `01-overview/01-what-is-sglang.md`, `02-core-con
 
 ## Citing SGLang source
 
-The book's defining convention: when referring to SGLang code, write `` `path/to/file.py:LINE` `` (e.g. `radix_cache.py:270`). Readers click straight to the line in the pinned submodule. The submodule's pin is what makes these stable — see the rule above about not bumping it. The repo geography table in `README.md` (under "SGLang 仓库地标速查") is the canonical "where does X live in sglang/" lookup; update it whenever you cite a new subsystem.
+The book's defining convention: when referring to SGLang code, write `` `path/to/file.py:LINE` `` (e.g. `radix_cache.py:303`). Readers click straight to the line in the pinned submodule. The repo geography table in `README.md` (under "SGLang 仓库地标速查") is the canonical "where does X live in sglang/" lookup; update it whenever you cite a new subsystem.
 
 ## HTML build internals worth knowing
 

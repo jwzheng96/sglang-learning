@@ -20,10 +20,13 @@ SGLang 官方镜像：
 lmsysorg/sglang:latest                       # 最新稳定
 lmsysorg/sglang:v0.x.y                       # 固定版本
 lmsysorg/sglang:dev                          # 开发版
-lmsysorg/sglang:v0.x.y-cu124                 # 指定 CUDA 版本
+lmsysorg/sglang:latest-runtime               # 精简运行时镜像
+lmsysorg/sglang:v0.x.y-cu12 / *-cu129        # CUDA 12 变体（以 tag 列表为准）
 ```
 
-镜像里包含：CUDA toolkit、PyTorch、FlashInfer、Triton、SGLang、常用依赖。
+当前 `latest`/`dev` 默认基于 CUDA 13；`latest` 和 `dev` 都是可变 tag。生产环境应先在
+目标驱动/GPU 上验证一个版本 tag，再锁定 image digest；跟踪本书的 `main` 基线时则使用
+与目标 commit 对齐的 `dev` digest 或自行从源码构建。
 
 跑一下：
 
@@ -32,8 +35,7 @@ docker run --rm -it --gpus all --ipc=host \
     -p 30000:30000 \
     -v ~/.cache/huggingface:/root/.cache/huggingface \
     lmsysorg/sglang:latest \
-    python -m sglang.launch_server \
-        --model-path Qwen/Qwen2.5-7B-Instruct \
+    sglang serve Qwen/Qwen2.5-7B-Instruct \
         --host 0.0.0.0 \
         --port 30000
 ```
@@ -52,8 +54,8 @@ docker run --rm -it --gpus all --ipc=host \
 
 ```dockerfile
 # Dockerfile.sglang
-ARG CUDA_VERSION=12.4.1
-FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu22.04
+ARG CUDA_VERSION=13.0.1
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
@@ -69,7 +71,7 @@ RUN apt-get update && apt-get install -y \
 RUN ln -sf /usr/bin/python3.11 /usr/bin/python
 
 # 装 sglang
-ARG SGLANG_VERSION=0.5.0
+ARG SGLANG_VERSION=0.5.18
 RUN pip install --upgrade pip && \
     pip install "sglang[all]==${SGLANG_VERSION}"
 
@@ -79,14 +81,14 @@ RUN python -m sglang.check_env || true
 WORKDIR /workspace
 EXPOSE 30000
 
-ENTRYPOINT ["python", "-m", "sglang.launch_server"]
+ENTRYPOINT ["sglang", "serve"]
 CMD ["--help"]
 ```
 
 build：
 
 ```bash
-docker build -t mycompany/sglang:0.5.0-cu124 -f Dockerfile.sglang .
+docker build -t mycompany/sglang:0.5.18-cu130 -f Dockerfile.sglang .
 ```
 
 ---
@@ -95,33 +97,31 @@ docker build -t mycompany/sglang:0.5.0-cu124 -f Dockerfile.sglang .
 
 ```dockerfile
 # Stage 1: 构建
-FROM nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04 AS builder
+FROM nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04 AS builder
 RUN apt-get update && apt-get install -y python3.11 python3-pip
-RUN pip install --user "sglang[all]==0.5.0"
+RUN pip install --user "sglang[all]==0.5.18"
 
 # Stage 2: 运行（不带 devel）
-FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+FROM nvidia/cuda:13.0.1-cudnn-runtime-ubuntu24.04
 RUN apt-get update && apt-get install -y python3.11
 COPY --from=builder /root/.local /root/.local
 ENV PATH=/root/.local/bin:$PATH
 
 EXPOSE 30000
-ENTRYPOINT ["python", "-m", "sglang.launch_server"]
+ENTRYPOINT ["sglang", "serve"]
 ```
 
 效果：镜像从 ~20 GB → ~8 GB。
 
 ---
 
-## 4. CUDA / 驱动兼容矩阵
+## 4. CUDA / 驱动兼容
 
-| Host 驱动 | 容器 CUDA | 备注 |
-| --- | --- | --- |
-| 535+ | 12.4 / 12.6 / 12.8 | ✓ |
-| 525-534 | 最多 12.2 | 可能不支持新 GPU 特性 |
-| 470+ | 11.8 | 老服务器，性能差 |
-
-宿主机驱动版本必须 ≥ 容器 CUDA。`nvidia-smi` 第一行看驱动。
+不要把固定的 driver/CUDA 数字表复制进长期配置。先从目标 SGLang tag 的 release notes
+确认它使用 CUDA 13、CUDA 12.9 还是其它变体，再对照 NVIDIA 的 CUDA compatibility
+文档核验最低驱动，并在目标节点执行 `nvidia-smi` 与 `python -m sglang.check_env`。
+宿主机只需提供兼容驱动，CUDA userspace 来自容器；版本不匹配时常见症状是容器能启动，
+但加载 PyTorch 或 JIT kernel 时才报错。
 
 ---
 
@@ -168,8 +168,7 @@ docker run --gpus all --ipc=host --shm-size=64g \
     -p 30000:30000 \
     -v ~/.cache/huggingface:/root/.cache/huggingface \
     lmsysorg/sglang:latest \
-    python -m sglang.launch_server \
-        --model-path meta-llama/Llama-3.1-70B-Instruct \
+    sglang serve meta-llama/Llama-3.1-70B-Instruct \
         --tp 4 \
         --port 30000
 ```
@@ -184,8 +183,7 @@ docker run --gpus all --ipc=host --shm-size=64g \
 ### 7.1 端口暴露
 
 ```bash
--p 30000:30000                    # HTTP API
--p 31000:31000                    # metrics（独立端口可选）
+-p 30000:30000                    # HTTP API 与 /metrics
 -p 5000:5000                      # disagg bootstrap
 ```
 
@@ -204,10 +202,8 @@ services:
         reservations:
           devices: [{ driver: nvidia, device_ids: ["0","1"], capabilities: [gpu] }]
     command:
-      - python
-      - -m
-      - sglang.launch_server
-      - --model-path
+      - sglang
+      - serve
       - Qwen/Qwen2.5-72B-Instruct
       - --tp
       - "2"
@@ -219,16 +215,23 @@ services:
       resources:
         reservations:
           devices: [{ driver: nvidia, device_ids: ["2","3"], capabilities: [gpu] }]
-    command: [..., --tp, "2"]
+    command:
+      - sglang
+      - serve
+      - Qwen/Qwen2.5-72B-Instruct
+      - --tp
+      - "2"
 
   router:
-    image: lmsysorg/sglang-router:latest
+    image: lmsysorg/sgl-model-gateway:latest
     ports: ["30000:30000"]
     depends_on: [sglang-1, sglang-2]
     command:
       - --worker-urls
       - http://sglang-1:30000
       - http://sglang-2:30000
+      - --policy
+      - cache_aware
       - --port
       - "30000"
 ```

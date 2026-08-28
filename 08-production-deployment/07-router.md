@@ -1,317 +1,208 @@
-# 生产 7：sgl-router 架构与路由策略
+# 生产 7：Router 与 SGLang Model Gateway
 
-> **谁该读这一篇？** 要在 SGLang 副本前置 router、做 cache-aware 路由 / 灰度 / 健康检查的工程师。
+> **谁该读这一篇？** 要在多个 SGLang worker 前置路由、配置 cache-aware/负载策略，或搭建 PD/gRPC/多模型网关的工程师。
 > **前置阅读：** [`05-distributed/02-data-parallelism.md`](../05-distributed/02-data-parallelism.md)。
-> **耗时：** 30 分钟
-> **学完能：**
-> 1. 启动并配 sgl-router；
-> 2. 选对路由策略（cache-aware / shortest-queue / round-robin）；
-> 3. 解释 Cache-aware 路由怎么近似匹配 prefix；
-> 4. 加灰度发布；
-> 5. 排查 router 偏向某副本 / 不均衡的问题。
 
----
+## 1. 组件选择
 
-## 1. Router 是什么
+当前仓库有两个相关实现：
 
-```
-Client ─▶ Router ──┬─▶ SGLang Worker 1
-                   ├─▶ SGLang Worker 2
-                   └─▶ SGLang Worker N
-```
-
-职责：
-
-- 接收客户端 HTTP 请求。
-- 选一个最合适的 worker 转发。
-- 健康检查、故障切换。
-- 监控统计。
-
-源码：[`sglang/rust/sgl_router/`](../sglang/rust/) 或独立的 `sgl-router/` 目录。Rust 实现，因为它要承受高 QPS。
-
----
-
-## 2. 启动
-
-安装：
-
-```bash
-pip install sgl-router    # 或者 cargo install
-```
-
-启动：
-
-```bash
-sglang-router \
-    --worker-urls http://worker1:30001 http://worker2:30001 \
-    --policy cache_aware \
-    --port 30000 \
-    --host 0.0.0.0
-```
-
-K8s 部署见 [`02-kubernetes.md`](02-kubernetes.md) §4。
-
----
-
-## 3. 路由策略
-
-| 策略 | 选择标准 | 适合 |
+| 组件 | 适用场景 | 入口 |
 | --- | --- | --- |
-| `random` | 随机 | 测试 |
-| `round_robin` | 轮询 | 均匀流量 |
-| `shortest_queue` | 队列最短 | 负载敏感 |
-| `cache_aware` | 命中 prefix 最长 | SGLang 招牌（推荐） |
-| `consistent_hash` | 按 session / user 一致性 hash | 多轮对话 sticky |
+| `experimental/sgl-router` | 单模型、静态 URL 或 Kubernetes EndpointSlice | `sgl-router` Rust binary |
+| `sgl-model-gateway` | 多模型（IGW）、PD、HTTP/gRPC、OpenAI 后端、重试/熔断/历史/MCP | `sgl-model-gateway` 或 `python3 -m sglang_router.launch_router` |
 
-切换：
+两者都提供 OpenAI 兼容 API 和 `/metrics`；不要再使用旧的
+`pip install sgl-router` 或 `--worker-weights` 示例，安装方式以对应目录的
+README/发行包为准。
+
+## 2. 最小拓扑
+
+```
+Client ─▶ Router/Gateway ──┬─▶ SGLang worker 1
+                           ├─▶ SGLang worker 2
+                           └─▶ SGLang worker N
+```
+
+Router 只负责请求路由和可靠性；每个 worker 独立持有 GPU KV cache。cache-aware
+信号来自 router 的 prefix tree 或外部 KV indexer，不是把 GPU KV 复制到 router。
+
+## 3. Experimental sgl-router
+
+从源码构建并运行：
 
 ```bash
---policy cache_aware
---policy shortest_queue
+cd sglang/experimental/sgl-router
+cargo build --release
+./target/release/sgl-router \
+  --host 0.0.0.0 --port 30000 \
+  --model-id qwen3 \
+  --tokenizer-path /models/qwen3/tokenizer.json \
+  --worker-urls http://10.0.0.1:30000 http://10.0.0.2:30000
 ```
 
----
+也可省略 `--tokenizer-path`，让 router 根据 `--model-id` 从 HuggingFace 下载
+tokenizer（需要网络和 `HF_TOKEN`/`HF_HOME` 配置）。Kubernetes 场景使用
+`--service-discovery`、`--service-discovery-namespace` 和 `--selector`；PD 拓扑则
+分别使用 `--prefill-selector` 与 `--decode-selector`。
 
-## 4. Cache-aware 路由实现
-
-挑战：router 不持有 RadixCache 副本（在 worker 里），怎么知道哪个 worker 命中？
-
-实现思路：
-
-```
-1. 每个 worker 周期性把自己的 RadixCache 摘要（hash 集合 / Bloom filter）上报给 router。
-2. Router 收到请求时，把 prompt 分块算 hash，查每个 worker 的摘要，找命中最多的。
-3. 多 worker 命中相同 prefix 时，选 shortest_queue 兜底。
-```
-
-源码细节（Rust）：
-
-```rust
-struct WorkerCacheView {
-    bloom: BloomFilter,           // 或 prefix tree summary
-    last_update: Instant,
-}
-
-impl Router {
-    fn pick(&self, prompt_hash_chunks: &[u64]) -> WorkerId {
-        let mut best = None;
-        let mut best_hits = 0;
-        for worker in self.workers.iter() {
-            let hits = prompt_hash_chunks.iter()
-                .filter(|h| worker.bloom.contains(h))
-                .count();
-            if hits > best_hits {
-                best_hits = hits;
-                best = Some(worker.id);
-            }
-        }
-        best.unwrap_or(self.shortest_queue())
-    }
-}
-```
-
-不是精确匹配（Bloom filter 有 false positive），但实际效果接近精确。
-
----
-
-## 5. 灰度发布
-
-部分流量打到新版本：
+外部 KV indexer 示例：
 
 ```bash
-sglang-router \
-    --worker-urls http://stable:30001 http://canary:30001 \
-    --worker-weights "0.9,0.1" \
-    --policy round_robin
+./target/release/sgl-router \
+  --model-id qwen3 --tokenizer-path /models/qwen3/tokenizer.json \
+  --worker-urls http://10.0.0.1:30000 http://10.0.0.2:30000 \
+  --policy cache_aware_zmq \
+  --kv-indexer-endpoint http://10.0.0.10:50051 \
+  --kv-indexer-query-timeout-ms 100 \
+  --kv-indexer-query-max-inflight 32
 ```
 
-10% 流量打 canary，观察 canary 的 metrics。
-SGLang Router 也支持基于 header 的精确路由（如带 `X-Canary: true` 走 canary）。
+indexer 查询超时、连接失败或服务端拒绝会返回 `503`；不会静默切换到另一个
+缓存信号。完整参数以 `sgl-router --help` 为准。
 
----
+### 3.1 三类信号不要混淆
 
-## 6. 健康检查
+当前 worker 能暴露三类不同信息：
 
-Router 周期性发健康 ping：
+1. KV placement event 描述 block 存入、移除或清空，供 router/indexer 重建缓存位置；
+2. 外部 KV indexer 回答“某个 prompt 的 block 在哪些 worker”；
+3. 可选 runtime-load socket 发布每个 scheduler 的 `num_running_reqs`、
+   `num_waiting_reqs`、KV 已用 token、KV 容量和 rank。
 
-```
-GET /health             worker → 200 if alive
-GET /health_generate    worker → 实际跑一个请求验证
-```
+第 3 类通过 worker 的 `--load-publish-endpoint auto` 显式开启，默认关闭，并且要求
+同时配置 `--kv-events-config`。`auto` 在 KV event 端口范围后为每个 DP rank 分配
+load 端口；`/server_info` 的 `kv_events` block 会返回
+`load_endpoint_port_base` 与 `load_topic`。发布周期复用
+`--load-snapshot-publish-interval`，实际部署要给同机 worker 的端口范围留足间隔。
 
-worker fail：
+这是一条供进程外 load-aware router 使用的 ZMQ PUB 协议，不等于 bundled
+experimental router 的外部 indexer 查询，也不改变上面的 `503` 语义。消费者必须
+显式支持 `LoadStat` wire format；发布或订阅异常时应回退到自身维护的 in-flight
+负载信号，而不能把陈旧 gauge 当成当前 scheduler 状态。
 
-- 暂时移出 backend pool。
-- 周期性 retry 重新加入。
-- 触发告警。
+源码：[`load_publisher.py:72`](../sglang/python/sglang/srt/managers/scheduler_components/load_publisher.py)、
+[`server_args.py:1598`](../sglang/python/sglang/srt/server_args.py)。
 
----
+## 4. SGLang Model Gateway
 
-## 7. 故障切换
-
-worker crash 中途：
-
-- 当前 in-flight 请求 fail（客户端看到 5xx）。
-- 后续请求自动避开。
-- 客户端应配重试（带 jitter）。
-
-注意：**router 不做请求 replay**（有状态请求不能简单 replay）。
-
----
-
-## 8. 性能数字
-
-Rust 实现的 router 单 pod 能扛 50k+ QPS（远超后端 worker 容量）。
-通常一个 router pod 服务多个 worker pod 副本即可。
-
-```
-router 单 pod → 10 worker pod → 10 × 100 QPS = 1000 QPS aggregate
+```bash
+cd sglang/sgl-model-gateway
+cargo build --release
+./target/release/sgl-model-gateway \
+  --worker-urls http://worker1:8000 http://worker2:8000 \
+  --policy cache_aware
 ```
 
----
+开发或 Python launcher：
 
-## 9. 监控指标
-
-```
-sglang_router:requests_total
-sglang_router:request_duration_seconds
-sglang_router:worker_health{worker="..."}
-sglang_router:routing_decisions{policy="...", worker="..."}
-sglang_router:cache_hit_estimated   # router 算的命中估计
+```bash
+python3 -m sglang_router.launch_router \
+  --worker-urls http://worker1:8000 http://worker2:8000 \
+  --policy cache_aware
 ```
 
-健康范围：
+PD 路由可以独立指定 prefill/decode 策略：
 
-- 所有 worker 均衡（routing_decisions 分布均匀）。
-- worker_health 全 1。
-- cache_hit_estimated 比单 worker 高（因为 router 选了最优）。
+```bash
+./target/release/sgl-model-gateway \
+  --pd-disaggregation \
+  --prefill http://prefill1:30001 9001 \
+  --decode http://decode1:30011 \
+  --policy cache_aware --prefill-policy cache_aware --decode-policy power_of_two
+```
 
----
+多模型 inference gateway（IGW）通过 worker registry 动态登记：
 
-## 10. 常见问题
+```bash
+./target/release/sgl-model-gateway --enable-igw --policy cache_aware
+curl -X POST http://localhost:30000/workers \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"http://worker-a:8000","model_id":"qwen3","priority":10}'
+curl http://localhost:30000/workers
+```
 
-| 现象 | 排查 |
+## 5. 路由策略
+
+Model Gateway 当前支持：
+
+| 策略 | 行为 | 适合 |
+| --- | --- | --- |
+| `random` | 均匀随机选择 | 基线/测试 |
+| `round_robin` | 轮询 | 无缓存收益的简单服务 |
+| `cache_aware` | prefix tree + 阈值做重复 prompt 复用，并在失衡时平衡 | 共享 system prompt |
+| `power_of_two` | 随机抽两个 worker，选负载较低者 | 负载波动明显 |
+| `bucket` | 按 bucket/DP 亲和性选择 | 需要固定分组 |
+
+`cache_aware` 是近似的路由决策：真实 KV 仍在 worker GPU，树状态会变化，
+因此它不是一致性或正确性保证。可调参数包括 `--cache-threshold`、
+`--balance-abs-threshold`、`--balance-rel-threshold`、`--eviction-interval` 和
+`--max-tree-size`。
+
+## 6. 健康、重试与故障切换
+
+Gateway 提供 `/liveness`、`/readiness`、`/health`、`/health_generate`；readiness
+会检查健康 worker，PD 模式还要检查 prefill/decode 配对。生产探针应给 CUDA
+Graph capture 和模型加载留足启动时间。
+
+Gateway 的数据面包含每 worker circuit breaker、指数退避重试（带 jitter）、
+token bucket 与可选 FIFO 请求队列，以及 PD worker 的 `/flush_cache` 管理。
+请求中途失败时 router 不会无条件 replay 有状态请求；客户端仍应使用带 jitter
+的有限重试，并保证幂等键/会话语义。
+
+## 7. API 与观测
+
+常用接口包括 `/v1/chat/completions`、`/v1/responses`、`/v1/embeddings`、
+`/v1/rerank`、`/v1/classify`，以及 `/v1/tokenize`/`/v1/detokenize`。gRPC
+模式在 router 本地完成 tokenizer、reasoning parser 和 tool parser，再将流式
+请求发送到 SRT gRPC worker。
+
+启用 Prometheus（gateway 默认监听 `0.0.0.0:29000`）：
+
+```bash
+./target/release/sgl-model-gateway \
+  --worker-urls http://worker1:8000 \
+  --prometheus-host 0.0.0.0 --prometheus-port 29000
+```
+
+重点关注 `smg_router_*`、`smg_worker_*`、`smg_worker_cb_*`、
+`smg_worker_retries_*` 和 `smg_discovery_*`；SGLang worker 自身的 `sglang:*`
+指标见 [`03-monitoring.md`](03-monitoring.md)。
+
+## 8. 排查清单
+
+| 现象 | 检查 |
 | --- | --- |
-| 流量倾斜某副本 | Cache-aware 策略 + 业务 prompt 集中；考虑加 sticky session 或换 policy |
-| 健康检查 false negative | start-period 给足，区分 /health vs /health_generate |
-| 灰度 canary 没流量 | header 配置错；权重为 0 |
-| router 自己 CPU 100% | 单 router pod 流量过大；多副本 |
-| 跨节点延迟高 | router 和 worker 同 AZ |
+| cache-aware 命中下降 | eviction、tree 大小、`max-tree-size`，必要时切 `power_of_two` |
+| 流量长期倾斜 | cache-aware 的倾斜可能是预期；比较 worker load，再调 balance 阈值 |
+| worker 被摘除 | `/health`、熔断器状态、连续失败次数和连接超时 |
+| PD 请求 503 | prefill/decode 是否都 ready，bootstrap port 和 selector 是否匹配 |
+| gRPC 请求失败 | tokenizer/model path、reasoning/tool parser 与 worker 能力是否一致 |
+| router CPU 高 | 请求量、tree 大小和 discovery 刷新频率，增加 gateway 副本 |
 
----
+## 9. 小结
 
-## 11. 加自定义路由策略
+- 单模型静态路由可用 experimental `sgl-router`；多模型、PD、gRPC 和可靠性能力优先使用 `sgl-model-gateway`。
+- `cache_aware` 使用 prefix/tree 信号做路由近似，不共享 GPU KV，也不是 Bloom filter API 的承诺。
+- 灰度应在 Kubernetes/service mesh 或独立 worker pool 层完成；当前 CLI 没有可依赖的 `--worker-weights` 合同。
+- 健康检查、熔断、重试、Prometheus 和 OpenTelemetry 应作为生产配置的一部分。
 
-Rust router 是开源的，可以自己加策略：
+## 10. 自检
 
-```rust
-// 例如：选最便宜的 worker
-fn pick_cheapest(workers: &[Worker]) -> WorkerId {
-    workers.iter()
-        .min_by_key(|w| w.cost_per_token)
-        .unwrap().id
-}
-```
+1. Router 是否持有 RadixCache 的 KV？
 
-打包成 plugin，启动时 `--policy custom:cheapest`。
+   不持有。KV 在 worker 的设备/层级缓存中；router 只维护 prefix/tree 或 indexer 查询结果。
 
----
+2. 外部 KV indexer 查询失败时会发生什么？
 
-## 12. 与 Service Mesh 的关系
+   `cache_aware_zmq` 会将失败、超时或服务端拒绝报告为 `503`，不会静默使用过期或不同来源的信号。
 
-K8s 里有 Istio / Linkerd 做 traffic management，能不能不用 sgl-router？
-- 通用 service mesh 不知道"cache-aware"——它做不到 SGLang router 的 cache 优化。
-- 但可以共存：Istio 做 mTLS / 限流，sgl-router 做 cache-aware。
-- 或：Istio + Gateway API Inference Extension（vLLM 生态在推）。
+3. 什么时候选 `power_of_two` 而不是 `cache_aware`？
 
-详见 [`vllm-learning/08-production-deployment/03-gateway-and-service-mesh.md`](../../vllm/vllm-learning/08-production-deployment/03-gateway-and-service-mesh.md)。
+   prompt 重复率低、worker 负载差异大，或缓存树维护成本超过收益时，`power_of_two` 通常更合适。
 
----
+## 11. 下一步
 
-## 13. 小结
-
-- sgl-router 是 SGLang 推荐的多副本前置，Rust 实现。
-- Cache-aware 是核心创新：用 Bloom filter 近似匹配 prefix。
-- 支持灰度、健康检查、故障切换。
-- 单 router pod 50k+ QPS，性能不是瓶颈。
-- 自定义策略可插件化。
-
----
-
-## 14. 自检
-
-1. **Cache-aware 路由的实现思路？为什么不精确？**
-
-   <details><summary>答案</summary>
-
-   思路：每 worker 周期上报 RadixCache 摘要（Bloom filter 或 prefix hash 集合）给 router；router 收请求时把 prompt chunk hash，查每 worker 的摘要，选命中最多的。
-   不精确的原因：
-   (a) **Bloom filter 有 false positive**：worker 不一定真有这个 prefix，可能 hash 碰撞。
-   (b) **更新有延迟**：摘要 1-5s 更新一次，router 看到的可能是几秒前的 cache 状态。
-   (c) **驱逐未同步**：worker 刚 evict 了某节点，摘要还没更新。
-   后果：偶尔路由到 cache miss 的 worker，但远比 round-robin 准。生产实测命中率从 round-robin 的 25% 提升到 cache-aware 的 65%+。
-   </details>
-
-2. **Router 自己存 RadixCache 副本吗？**
-
-   <details><summary>答案</summary>
-
-   **不存**。RadixCache 持有真实 KV 张量在 GPU 上，跨 router-worker 共享技术上能做（CUDA IPC + 跨节点 RDMA）但代价巨大。
-   Router 只持有 **cache 摘要**（Bloom filter / 小型 hash 集合），用于近似匹配做路由决策；几 MB 数据，CPU 上跑。
-   想真正共享 KV 要走 **disagg KV transfer**（P/D 分离架构），那是另一个量级的复杂度，目前小范围生产。
-   </details>
-
-3. **灰度发布在 router 怎么配？**
-
-   <details><summary>答案</summary>
-
-   方式 1 - **权重路由**：
-   ```bash
-   sglang-router \
-     --worker-urls http://stable:30001 http://canary:30001 \
-     --worker-weights "0.95,0.05"     # 5% 流量打 canary
-   ```
-   配 round-robin 或 random 策略均匀分流。
-   方式 2 - **Header 路由**（精确控制）：
-   - 按 `X-Canary: true` header 路由到 canary。
-   - 业务侧选定 1% 用户带这个 header。
-   - 适合"灰度某些 internal user"或"小流量长时间观察"。
-   方式 3 - **DNS / Service Mesh**：router 之外用 Istio VirtualService 控权重；好处是 router 不需要重启。
-   监控 canary 24 小时 SLO 指标，没退化再扩到 50% → 100%。
-   </details>
-
-4. **Router 健康检查 false negative 怎么避免？**
-
-   <details><summary>答案</summary>
-
-   False negative = worker 健康但被 router 标记 unhealthy → 流量被异常拒绝。
-   常见原因和对策：
-   (a) **超时太短**：worker 处理慢请求时 healthcheck 卡住；用 `/health` 而不是 `/health_generate`（前者轻量）。
-   (b) **start-period 不够**：worker 还在 capture CUDA Graph 时被探测；给 5-10 分钟 grace period。
-   (c) **失败阈值低**：网络偶尔丢包就标 unhealthy；阈值 3-5 次连续失败。
-   (d) **healthcheck 频率太高**：每秒 ping 把 worker 压垮（罕见但有）；5-15s 一次足够。
-   (e) **服务依赖**：worker 依赖外部组件（如 weight server）暂时不可用 → healthcheck 失败；分离 liveness（容器健康）和 readiness（业务就绪）。
-   实践：start-period 长 + 失败阈值 3 + 间隔 10s + `/health` 轻量探针 + readiness 用 `/health_generate`。
-   </details>
-
-5. **流量倾斜某副本时考虑换什么策略？**
-
-   <details><summary>答案</summary>
-
-   倾斜的根因决定策略：
-   (1) **业务 prompt 集中**：业务 80% 流量都问类似问题，cache-aware 把它们集中到同副本——这是**好事**（cache 命中最大化）；但负载不均时可以叠加 **shortest_queue 兜底**：cache_aware + shortest_queue，命中相同时按队列分流。
-   (2) **某 worker 偶尔慢**：硬件差异、邻居 noisy（共享节点）；切到 `shortest_queue` 让慢 worker 自动少收流量。
-   (3) **新 worker 上线 cache 空**：cache-aware 把它跳过——这其实合理（让老 worker 继续命中），新 worker 慢慢被 round-robin 喂热；不要主动调策略。
-   (4) **某 worker 一直 0 流量**：可能 health check 失效；先排查 healthcheck false negative。
-   原则：cache-aware 自带"倾斜"性，要的不是绝对均匀，是 cache 命中最大化 + worst case 兜底。
-   </details>
-
----
-
-## 15. 下一步
-
-- [`08-multi-tenant.md`](08-multi-tenant.md) — 多业务隔离。
-- [`09-versioning.md`](09-versioning.md) — 模型版本与路由。
-- [`05-distributed/02-data-parallelism.md`](../05-distributed/02-data-parallelism.md) — DP 拓扑。
-
-> 上游源码：[`sglang/rust/sgl_router/`](../sglang/rust/) 或 `sgl-router/` 仓库。
+- [`08-multi-tenant.md`](08-multi-tenant.md) — 多租户隔离。
+- [`09-versioning.md`](09-versioning.md) — 版本灰度与回滚。
+- 上游说明：[`sgl-router/README.md`](../sglang/experimental/sgl-router/README.md)、[`sgl-model-gateway/README.md`](../sglang/sgl-model-gateway/README.md)。

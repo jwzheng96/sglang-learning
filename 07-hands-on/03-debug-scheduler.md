@@ -17,7 +17,7 @@
 最低侵入的方式：
 
 ```bash
-python -m sglang.launch_server --log-level debug ...
+sglang serve MODEL_PATH --log-level debug ...
 ```
 
 或者更细粒度：
@@ -25,7 +25,7 @@ python -m sglang.launch_server --log-level debug ...
 ```bash
 SGLANG_LOG_LEVEL=debug \
 SGLANG_LOG_BATCH_STATS=1 \
-python -m sglang.launch_server ...
+sglang serve MODEL_PATH ...
 ```
 
 环境变量列表见 [`srt/environ.py`](../sglang/python/sglang/srt/environ.py)。
@@ -44,7 +44,7 @@ python -m sglang.launch_server ...
 
 ## 2. 插桩 scheduler（看 batch 演化）
 
-修改 [`scheduler.py:event_loop_normal`](../sglang/python/sglang/srt/managers/scheduler.py)（1372）：
+修改 [`scheduler.py:event_loop_normal`](../sglang/python/sglang/srt/managers/scheduler.py)（1759）：
 
 ```python
 def event_loop_normal(self):
@@ -143,9 +143,9 @@ watch -n 1 'curl -s localhost:30000/metrics | grep -E "cache_hit|waiting|running
 | 看到 | 意味着 |
 | --- | --- |
 | `cache_hit_rate` 突降 | 业务变了 / cache 被刷了 / evict 多 |
-| `waiting_queue_size` 持续涨 | 容量不够 / chunk prefill 节奏不对 |
+| `sglang:num_queue_reqs` 持续涨 | 容量不够 / chunk prefill 节奏不对 |
 | `running_requests` 卡上限 | max_running_requests 设小了 |
-| `kv_pool_used` 接近 100% | evict 频繁 |
+| `sglang:token_usage` 接近 1 | KV pool 紧张，evict 可能频繁 |
 | `gen_throughput` 突降 | 大 prompt 进来抢算力 / cuda graph fallback |
 
 ---
@@ -172,7 +172,7 @@ profile.svg 是火焰图，看 scheduler 主循环里时间花在哪。
 
 ```bash
 nsys profile --gpu-metrics-device=0 -o sglang.qdrep \
-    python -m sglang.launch_server ... &
+    sglang serve MODEL_PATH ... &
 
 # 跑请求...
 
@@ -195,9 +195,9 @@ nsys profile --gpu-metrics-device=0 -o sglang.qdrep \
 1. 客户端实测：TTFT、TPOT、E2E 各多少？
 2. 看 /metrics 端：
    - cache_hit_rate
-   - waiting_queue_size
+   - `sglang:num_queue_reqs`
    - gen_throughput
-   - kv_pool_used
+   - `sglang:token_usage` / `sglang:kv_used_tokens`
 3. 看 scheduler log：
    - 这个 rid 是什么时候进 queue、什么时候开始 prefill、什么时候开始 decode
 4. 如果 server 端时间和客户端基本一致 → 网络问题
@@ -257,12 +257,14 @@ sudo py-spy dump --pid <pid>
 
 ## 12. 自检
 
-1. **看到 `waiting_queue_size` 持续涨，应该先看 metrics 还是 log？**
+1. **看到 `sglang:num_queue_reqs` 持续涨，应该先看 metrics 还是 log？**
 
    <details><summary>答案</summary>
 
    先看 **metrics**，再看 log。
-   metrics 几秒能给出全局判断：`cache_hit_rate`（命中低 → cache miss 多）、`prefill_tokens_per_iter`（接近 max_prefill_tokens → budget 饱和）、`kv_pool_used`（高 → 显存紧 evict 多）、`gen_throughput`（低 → GPU 瓶颈）。
+   metrics 几秒能给出全局判断：`sglang:cache_hit_rate`（命中低 → cache miss 多）、
+   `sglang:token_usage`/`sglang:kv_used_tokens`（高 → 显存紧 evict 多）、
+   `sglang:gen_throughput`（低 → GPU 瓶颈）。prefill budget 则结合启动参数和队列长度判断。
    组合判断后再带着假设去 log 里查具体请求行为（哪个 rid 排队多久、是不是被 chunk prefill 切片）。
    先看 log 反过来：几万行扫不动，没有方向。
    </details>
@@ -303,21 +305,24 @@ sudo py-spy dump --pid <pid>
    (3) **KV pool evict 加剧**：max_running_requests 升 / KV pool 缩，热 prefix 被频繁 evict。
    (4) **router 路由策略变化**：从 cache-aware 切到 round-robin，请求被打散到不同副本。
    (5) **RadixCache bug**：罕见，但版本升级时 regression。
-   定位：业务侧问"最近改 prompt 了吗"；自己 diff 最近的 Helm / config；看 `kv_pool_used` 和 evict 频率。
+   定位：业务侧问"最近改 prompt 了吗"；自己 diff 最近的 Helm / config；看
+   `sglang:token_usage`、`sglang:kv_evictable_tokens` 和 eviction 指标。
    </details>
 
 5. **CUDA Graph fallback 多怎么诊断？**
 
    <details><summary>答案</summary>
 
-   metric: `cuda_graph_fallback_count / cuda_graph_replay_count > 5%` 是黄牌。
+   metric: 用 `sglang:cuda_graph_passes_total{mode="decode_none"}` 与
+   `mode="decode_cuda_graph"` 的比例判断 eager 路径是否过多；prefill 对应
+   `prefill_none` / `prefill_cuda_graph`。
    常见原因：
    (1) **Prefill batch 多**：chunked prefill 关掉时长 prompt 跑完整 prefill 不能走 graph；开 chunked + piecewise CUDA graph。
-   (2) **LoRA adapter 切换**：每切 adapter 都 fallback；查 `lora_swap_count`。
+   (2) **LoRA batch 形状**：比较 LoRA pool 利用率、日志与 `decode_none` 比例；当前没有内建 `lora_swap_count`。
    (3) **Speculative draft tree 形状变**：spec_v2 默认动态 tree，graph 命中率低。
    (4) **batch_size 落"洞"**：实际 batch=5 但 graph 列表只有 [1,2,4,8,16]，padding 到 8 浪费；或者 padding 关了就 fallback。
    (5) **grammar mask 切换**：受约束输出请求 + 自由 gen 请求同 batch 时 fallback。
-   解决：调 `--cuda-graph-bs` 覆盖业务实际 batch size 分布；分开部署 LoRA / 受约束输出业务。
+   解决：调 `--cuda-graph-bs-decode` 覆盖业务实际 batch size 分布；必要时分开部署 LoRA / 受约束输出业务。
    </details>
 
 ---

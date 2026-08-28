@@ -30,8 +30,7 @@ SGLang 自带几个基准入口：
 ## 2. 起 server
 
 ```bash
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2.5-7B-Instruct \
+sglang serve Qwen/Qwen2.5-7B-Instruct \
     --port 30000 \
     --tp 1 \
     --enable-metrics
@@ -315,7 +314,7 @@ curl http://localhost:30000/metrics > metrics_after.txt
    - 拐点：TTFT 突跳几倍（开始排队）。
    - 拐点后：TTFT 指数涨（队列堆积）。
    拐点的 rate 就是单副本上限 QPS。
-   也看 `waiting_queue_size` 指标：稳态 < 10 是没饱和，持续 > 50 是过载，突然涨是拐点。
+   也看 `sglang:num_queue_reqs`：相对同一模型/硬件的稳态基线持续上涨，且 TTFT 同步恶化，才说明到达率超过服务率；不要用固定的 10/50 请求阈值跨模型判断。
    单副本上限 = 拐点 × 0.8 留余量。
    </details>
 

@@ -34,9 +34,9 @@ HTTP request ─▶ TokenizerManager ─▶ ZMQ ─▶ Scheduler
 
 ---
 
-## 2. `TokenizerManager.__init__`（236+）
+## 2. `TokenizerManager.__init__`（407+）
 
-源码：[`tokenizer_manager.py:236`](../sglang/python/sglang/srt/managers/tokenizer_manager.py)。
+源码：[`tokenizer_manager.py:407`](../sglang/python/sglang/srt/managers/tokenizer_manager.py)。
 
 ```python
 def __init__(self, server_args, port_args):
@@ -80,9 +80,9 @@ PUSH 端发不出去也不阻塞（高水位时丢弃，可配置）；PULL 端�
 
 ---
 
-## 4. `ReqState`：in-flight 状态（142+）
+## 4. `ReqState`：in-flight 状态（223+）
 
-源码：[`tokenizer_manager.py:142`](../sglang/python/sglang/srt/managers/tokenizer_manager.py)。
+源码：[`tokenizer_manager.py:223`](../sglang/python/sglang/srt/managers/tokenizer_manager.py)。
 
 ```python
 @dataclass
@@ -103,9 +103,9 @@ class ReqState:
 
 ---
 
-## 5. `generate_request`：主路径（539+）
+## 5. `generate_request`：主路径（771+）
 
-源码：[`tokenizer_manager.py:539`](../sglang/python/sglang/srt/managers/tokenizer_manager.py)。
+源码：[`tokenizer_manager.py:771`](../sglang/python/sglang/srt/managers/tokenizer_manager.py)。
 
 简化版伪代码：
 
@@ -174,16 +174,20 @@ async def event_loop(self):
 收到 `BatchStrOutput`（一批请求的 detokenize 后字符串）后：
 
 ```python
-def handle_batch_output(self, batch):
-    for rid, text, finished in zip(batch.rids, batch.output_strs, batch.finished):
+async def _handle_batch_output(self, batch):
+    pending_notify = {}
+    for i, rid in enumerate(batch.rids):
         state = self.rid_to_state.get(rid)
         if state is None:
             continue                              # 请求已被 abort
-        state.text_queue.put_nowait(text)         # 塞队列
-        if finished:
-            state.finished = True
-            state.event.set()
+        state.finished = batch.finished_reasons[i] is not None
+        state.append_text(batch.output_strs[i])
+        state.out_list.append(build_output_dict(...))
+        pending_notify[rid] = state
+        if state.finished:
             del self.rid_to_state[rid]            # 清理
+    for state in pending_notify.values():
+        state.event.set()                          # 唤醒等待响应的协程
 ```
 
 ---
@@ -259,10 +263,10 @@ ZMQ 用 **`zmq.asyncio.Context`**，所以 `recv_pyobj()` / `send_pyobj()` 都�
 
 | 内容 | 文件:行 |
 | --- | --- |
-| 类定义 | [`tokenizer_manager.py:223`](../sglang/python/sglang/srt/managers/tokenizer_manager.py) |
-| `__init__` | [`tokenizer_manager.py:236`](../sglang/python/sglang/srt/managers/tokenizer_manager.py) |
-| `ReqState` | [`tokenizer_manager.py:142`](../sglang/python/sglang/srt/managers/tokenizer_manager.py) |
-| `generate_request` | [`tokenizer_manager.py:539`](../sglang/python/sglang/srt/managers/tokenizer_manager.py) |
+| 类定义 | [`tokenizer_manager.py:394`](../sglang/python/sglang/srt/managers/tokenizer_manager.py) |
+| `__init__` | [`tokenizer_manager.py:407`](../sglang/python/sglang/srt/managers/tokenizer_manager.py) |
+| `ReqState` | [`tokenizer_manager.py:223`](../sglang/python/sglang/srt/managers/tokenizer_manager.py) |
+| `generate_request` | [`tokenizer_manager.py:771`](../sglang/python/sglang/srt/managers/tokenizer_manager.py) |
 | `init_request_dispatcher` | [`tokenizer_manager.py`](../sglang/python/sglang/srt/managers/tokenizer_manager.py)（找 `init_request_dispatcher`） |
 | Score / 其它任务 | [`tokenizer_manager_score_mixin.py`](../sglang/python/sglang/srt/managers/tokenizer_manager_score_mixin.py) |
 | 控制 API（pause/resume） | [`tokenizer_control_mixin.py`](../sglang/python/sglang/srt/managers/tokenizer_control_mixin.py) |

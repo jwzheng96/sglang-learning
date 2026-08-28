@@ -16,11 +16,11 @@
 
 | 指标 | PromQL 模板 | 看什么 |
 | --- | --- | --- |
-| **TTFT p99** | `histogram_quantile(0.99, rate(sglang_e2e_first_token_latency_seconds_bucket[5m]))` | 用户感知"卡多久才开始打字" |
-| **TPOT p99** | `histogram_quantile(0.99, rate(sglang_inter_token_latency_seconds_bucket[5m]))` | 用户感知"打字速度" |
-| **Throughput** | `rate(sglang_generation_tokens_total[1m])` | 单副本 token/s |
-| **Cache hit rate** | `sglang_cache_hit_rate` 或 derived | 前缀命中率 |
-| **Queue depth** | `sglang_num_queue_reqs` | 排队长度 |
+| **TTFT p99** | `histogram_quantile(0.99, rate(sglang:time_to_first_token_seconds_bucket[5m]))` | 用户感知"卡多久才开始打字" |
+| **TPOT p99** | `histogram_quantile(0.99, rate(sglang:inter_token_latency_seconds_bucket[5m]))` | 用户感知"打字速度" |
+| **Throughput** | `rate(sglang:generation_tokens_total[1m])` | 单副本 token/s |
+| **Cache hit rate** | `sglang:cache_hit_rate` 或 derived | 前缀命中率 |
+| **Queue depth** | `sglang:num_queue_reqs` | 排队长度 |
 
 任何 dashboard 至少要有这 5 张图。
 
@@ -37,13 +37,13 @@ curl localhost:30000/metrics | grep "^sglang:" | head -30
 ```
 # 请求级别
 sglang:e2e_request_latency_seconds_bucket
-sglang:e2e_first_token_latency_seconds_bucket
+sglang:time_to_first_token_seconds_bucket
 sglang:inter_token_latency_seconds_bucket
 
 # 计数器
 sglang:num_requests_total
-sglang:num_input_tokens_total
-sglang:num_output_tokens_total
+sglang:prompt_tokens_total
+sglang:generation_tokens_total
 sglang:num_aborted_requests_total
 
 # 状态
@@ -54,21 +54,19 @@ sglang:cache_hit_rate
 sglang:gen_throughput
 
 # 调度器
-sglang:scheduler_idle_time
-sglang:prefill_tokens_per_iter
-sglang:decode_batch_size
+sglang:forward_execution_seconds_total
+sglang:queue_time_seconds
 
 # 投机解码（如开）
 sglang:spec_accept_rate
-sglang:spec_avg_accepted_tokens
+sglang:spec_accept_length
 
 # MoE（如适用）
-sglang:moe_expert_load
-sglang:moe_imbalance_ratio
-sglang:moe_alltoall_latency_ms
+sglang:eplb_balancedness
+sglang:estimated_flops_per_gpu_total
 ```
 
-源码：[`srt/observability/`](../sglang/python/sglang/srt/observability/) 和 [`srt/metrics/`](../sglang/python/sglang/srt/metrics/)。
+源码：[`srt/observability/`](../sglang/python/sglang/srt/observability/)，核心 Prometheus collector 在 [`metrics_collector.py`](../sglang/python/sglang/srt/observability/metrics_collector.py)。
 
 ---
 
@@ -101,42 +99,42 @@ groups:
   - name: sglang
     rules:
       - alert: SGLangTTFTHigh
-        expr: histogram_quantile(0.99, rate(sglang_e2e_first_token_latency_seconds_bucket[5m])) > 1
+        expr: histogram_quantile(0.99, rate(sglang:time_to_first_token_seconds_bucket[5m])) > 1
         for: 2m
         labels: {severity: warning}
         annotations:
           summary: "SGLang TTFT p99 > 1s on {{ $labels.instance }}"
 
       - alert: SGLangTPOTHigh
-        expr: histogram_quantile(0.99, rate(sglang_inter_token_latency_seconds_bucket[5m])) > 0.1
+        expr: histogram_quantile(0.99, rate(sglang:inter_token_latency_seconds_bucket[5m])) > 0.1
         for: 5m
         labels: {severity: warning}
         annotations:
           summary: "SGLang TPOT p99 > 100ms on {{ $labels.instance }}"
 
       - alert: SGLangCacheHitDrop
-        expr: avg_over_time(sglang_cache_hit_rate[10m]) < 0.2
+        expr: avg_over_time(sglang:cache_hit_rate[10m]) < 0.2
         for: 10m
         labels: {severity: warning}
         annotations:
           summary: "SGLang cache hit rate dropped < 20%"
 
       - alert: SGLangQueueBuildup
-        expr: avg_over_time(sglang_num_queue_reqs[5m]) > 100
+        expr: avg_over_time(sglang:num_queue_reqs[5m]) > 100
         for: 5m
         labels: {severity: critical}
         annotations:
           summary: "SGLang queue depth > 100 sustained — capacity?"
 
       - alert: SGLangAbortRateHigh
-        expr: rate(sglang_num_aborted_requests_total[5m]) > 1
+        expr: rate(sglang:num_aborted_requests_total[5m]) > 1
         for: 5m
         labels: {severity: critical}
         annotations:
           summary: "SGLang aborting requests on {{ $labels.instance }}"
 
       - alert: SGLangKVPoolFull
-        expr: sglang_num_used_tokens / sglang_max_total_num_tokens > 0.95
+        expr: sglang:num_used_tokens / sglang:max_total_num_tokens > 0.95
         for: 5m
         labels: {severity: warning}
         annotations:
@@ -149,13 +147,11 @@ groups:
         annotations:
           summary: "SGLang instance {{ $labels.instance }} is DOWN"
 
-      - alert: SGLangSpecAcceptRateLow
-        expr: avg_over_time(sglang_spec_accept_rate[10m]) < 0.5
-        for: 15m
-        labels: {severity: info}
-        annotations:
-          summary: "Spec decoding accept rate < 0.5 — negative optimization?"
 ```
+
+不要仅凭一个固定 acceptance 阈值告警：同一接受率在不同 draft 成本、batch size 和算法下收益不同。
+先用同负载 A/B benchmark 确认 profitable 区间，再按模型、算法和流量类型设置 recording rule 与告警阈值；
+最终告警仍应绑定 TPOT / 吞吐 SLO，而不是单独绑定 `sglang_spec_accept_rate`。
 
 ---
 
@@ -167,12 +163,12 @@ groups:
 | --- | --- | --- |
 | TTFT p50/p99 | Time series | 见 §1 |
 | TPOT p50/p99 | Time series | 见 §1 |
-| Throughput | Time series | `rate(sglang_generation_tokens_total[1m])` |
-| Cache hit rate | Stat | `sglang_cache_hit_rate` |
-| Running / Queue | Time series | `sglang_num_running_reqs` / `sglang_num_queue_reqs` |
-| KV pool used | Gauge | `sglang_num_used_tokens / sglang_max_total_num_tokens` |
-| Spec accept rate | Time series | `sglang_spec_accept_rate` (if applicable) |
-| Error rate | Stat | `rate(sglang_num_aborted_requests_total[5m])` |
+| Throughput | Time series | `rate(sglang:generation_tokens_total[1m])` |
+| Cache hit rate | Stat | `sglang:cache_hit_rate` |
+| Running / Queue | Time series | `sglang:num_running_reqs` / `sglang:num_queue_reqs` |
+| KV pool used | Gauge | `sglang:num_used_tokens / sglang:max_total_num_tokens` |
+| Spec accept rate | Time series | `sglang:spec_accept_rate` (if applicable) |
+| Error rate | Stat | `rate(sglang:num_aborted_requests_total[5m])` |
 
 可以用 Grafana 自带 LLM dashboards（社区有 SGLang 模板）作为起点，按业务调整。
 
@@ -183,9 +179,9 @@ groups:
 业务侧关心的 SLI：
 
 ```
-sli_ttft_p99_seconds  = histogram_quantile(0.99, rate(sglang_e2e_first_token_latency_seconds_bucket[1h]))
-sli_tpot_p99_seconds  = histogram_quantile(0.99, rate(sglang_inter_token_latency_seconds_bucket[1h]))
-sli_success_ratio     = (1 - rate(sglang_num_aborted_requests_total[1h]) / rate(sglang_num_requests_total[1h]))
+   sli_ttft_p99_seconds  = histogram_quantile(0.99, rate(sglang:time_to_first_token_seconds_bucket[1h]))
+sli_tpot_p99_seconds  = histogram_quantile(0.99, rate(sglang:inter_token_latency_seconds_bucket[1h]))
+sli_success_ratio     = (1 - rate(sglang:num_aborted_requests_total[1h]) / rate(sglang:num_requests_total[1h]))
 ```
 
 SLO 目标：
@@ -224,9 +220,13 @@ SGLang 日志 → stdout → Docker / K8s 收集 → Loki / ELK。
 SGLang 支持 OTel：
 
 ```bash
---otlp-endpoint http://otel-collector:4317 \
---otlp-traces-sampler-arg 0.01      # 1% 采样
+--enable-trace \
+--otlp-traces-endpoint otel-collector:4317 \
+--trace-modules request
 ```
+
+当前 server 参数没有 `--otlp-traces-sampler-arg`；需要采样时在 OpenTelemetry Collector
+配置 tail/head sampling，或按所用 OTel SDK 的环境变量合同配置，不要传不存在的 CLI flag。
 
 每个请求会生成一条 trace，包含：
 
@@ -297,7 +297,7 @@ with my_hist.time():
 
    TTFT 反映 prefill + 排队，TPOT 反映 decode 步时。TPOT 不变说明 GPU forward 性能正常。
    TTFT 突增原因：
-   (1) **排队**：waiting_queue_size 涨——流量突增 / 容量不够。
+   (1) **排队**：`sglang:num_queue_reqs` 涨——流量突增 / 容量不够。
    (2) **prompt 突然变长**：业务侧改 system prompt / RAG 带更多 context；prefill 算力翻倍。
    (3) **cache_hit_rate 跌**：突然命中率从 60% → 10%，每请求都从零 prefill。
    (4) **chunked prefill 触发**：长 prompt 被切多轮，TTFT 累计多步。
@@ -310,7 +310,7 @@ with my_hist.time():
    <details><summary>答案</summary>
 
    按优先级：
-   (1) **`sglang_num_used_tokens` / `sglang_max_total_num_tokens`**：KV pool 是否 95%+，evict 频繁；是的话 hit rate 跌是因为 cache 留不住。
+   (1) **`sglang:num_used_tokens` / `sglang:max_total_num_tokens`**：KV pool 是否 95%+，evict 频繁；是的话 hit rate 跌是因为 cache 留不住。
    (2) **业务方变更**：问业务有没改 prompt 模板（最常见，加 timestamp / random salt）。
    (3) **router 路由策略**：是否从 cache-aware 切到 round-robin / 重启了 router。
    (4) **新业务上线**：新 prompt 模板还没 warmup。
@@ -360,4 +360,4 @@ with my_hist.time():
 - [`05-incident-playbook.md`](05-incident-playbook.md) — 故障 runbook。
 - [`06-cost-tuning.md`](06-cost-tuning.md) — 成本和监控联系。
 
-> 上游源码：[`sglang/python/sglang/srt/observability/`](../sglang/python/sglang/srt/observability/)、[`sglang/python/sglang/srt/metrics/`](../sglang/python/sglang/srt/metrics/)。
+> 上游源码：[`sglang/python/sglang/srt/observability/`](../sglang/python/sglang/srt/observability/)。

@@ -60,6 +60,15 @@ python -m sglang.check_env
 第一次先用最小的开源模型 + 小显存设置，确保链路通：
 
 ```bash
+sglang serve Qwen/Qwen2.5-0.5B-Instruct \
+    --host 0.0.0.0 \
+    --port 30000 \
+    --mem-fraction-static 0.5
+```
+
+旧版环境也兼容等价的模块入口：
+
+```bash
 python -m sglang.launch_server \
     --model-path Qwen/Qwen2.5-0.5B-Instruct \
     --host 0.0.0.0 \
@@ -209,8 +218,8 @@ curl http://localhost:30000/metrics | head -50
 
 ```
 sglang:num_requests_total{...} 5
-sglang:num_input_tokens_total{...} 42
-sglang:num_output_tokens_total{...} 137
+sglang:prompt_tokens_total{...} 42
+sglang:generation_tokens_total{...} 137
 sglang:e2e_request_latency_seconds_bucket{le="0.05",...} 2
 sglang:e2e_request_latency_seconds_bucket{le="0.1",...} 5
 sglang:gen_throughput{...} 23.4
@@ -234,7 +243,7 @@ sglang:cache_hit_rate{...} 0.62          ← 重要：前缀命中率
 | 起 server 巨慢（> 5 分钟） | 第一次拉模型；之后会缓存在 `~/.cache/huggingface` |
 | 输出乱码 | tokenizer 不对；确认 `--model-path` 是个 Instruct 模型；检查 tokenizer 文件完整 |
 | 输出截断 | `max_tokens` 太小、或停止符匹配错 |
-| TTFT 很慢 | cache_hit_rate 低；CUDA Graph 没开；试 `--enable-cuda-graph` |
+| TTFT 很慢 | cache hit 低、prefill 太长或排队；查看分阶段指标和 CUDA Graph 自动选择日志 |
 | TPOT 很慢 | 检查 batch 大小、attention backend、量化是否开 |
 
 详细排障手册见 [`08-production-deployment/05-incident-playbook.md`](../08-production-deployment/05-incident-playbook.md)。
@@ -244,7 +253,7 @@ sglang:cache_hit_rate{...} 0.62          ← 重要：前缀命中率
 ## 10. 常用启动参数（速查）
 
 ```bash
-python -m sglang.launch_server --help | head -50   # 完整列表
+sglang serve --help | head -50   # 完整列表
 ```
 
 最常用的 10 个：
@@ -273,7 +282,7 @@ python -m sglang.launch_server --help | head -50   # 完整列表
 ```bash
 # Ctrl-C 优雅退出（会等当前请求结束）
 # 或者
-pkill -f sglang.launch_server
+pkill -TERM -f 'sglang(\.launch_server| serve)'
 ```
 
 ⚠️ 如果用了 `--tp > 1`，要确认所有 scheduler 子进程都退了，否则下次启动会端口/显存冲突。

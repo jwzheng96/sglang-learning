@@ -4,7 +4,7 @@
 > **前置阅读：** [`02-core-concepts/01-radix-attention.md`](../02-core-concepts/01-radix-attention.md)、[`02-core-concepts/03-cache-aware-scheduling.md`](../02-core-concepts/03-cache-aware-scheduling.md)、[`01-overview/02-architecture.md`](../01-overview/02-architecture.md)。最好先看 [`03-code-walkthrough/02-tokenizer-manager.md`](02-tokenizer-manager.md) 了解请求怎么进入 Scheduler。
 > **耗时：** 60 分钟
 > **学完能：**
-> 1. 在 IDE 里打开 `scheduler.py` 时不会被 3900 行吓退，能直接定位到主线；
+> 1. 在 IDE 里打开当前约 5,300 行的 `scheduler.py` 时不会被文件规模吓退，能直接定位到主线；
 > 2. 讲出一次 `event_loop_normal` 迭代里发生的 6 件事；
 > 3. 区分 normal loop 和 overlap loop 的设计动机；
 > 4. 看到一个调度异常（队列堆积、抢占、cache miss）能在源码里定位到位置；
@@ -12,35 +12,35 @@
 
 ---
 
-## 1. 第一步：把 3900 行的导航地图建起来
+## 1. 第一步：把约 5,300 行的导航地图建起来
 
 打开 [`sglang/python/sglang/srt/managers/scheduler.py`](../sglang/python/sglang/srt/managers/scheduler.py)，先 `grep "^class \|^def "` 一遍。
 你会看到：
 
 ```
-287    class Scheduler(  ... multiple mixins ... )
-297        def __init__(...)
-1351       def run_event_loop(self) -> None:
-1372       def event_loop_normal(self):
-1399       def event_loop_overlap(self):
-2348       def get_next_batch_to_run(self) -> Optional[ScheduleBatch]:
-2907       def run_batch(...)
-3084       def process_batch_result(...)
-3749   def dispatch_event_loop(scheduler: Scheduler):
-3780   def configure_scheduler_process(...)
-3837   def run_scheduler_process(...)
+396    class Scheduler(  ... multiple mixins ... )
+410        def __init__(...)
+1731       def run_event_loop(self) -> None:
+1783       def event_loop_normal(self):
+1818       def event_loop_overlap(self):
+3148       def get_next_batch_to_run(self) -> Optional[ScheduleBatch]:
+3806       def run_batch(...)
+4146       def process_batch_result(...)
+5217   def dispatch_event_loop(scheduler: Scheduler):
+5247   def configure_scheduler_process(...)
+5315   def run_scheduler_process(...)
 ```
 
 **主线只有 5 个函数**：
 
 ```
-run_scheduler_process  (3837)  ← 进程入口
-   └── dispatch_event_loop (3749)
+run_scheduler_process  (5315)  ← 进程入口
+   └── dispatch_event_loop (5217)
           └── event_loop_normal  / event_loop_overlap   ← 主循环
                  ├── recv_requests + process_input_requests
-                 ├── get_next_batch_to_run   (2348)     ← 决定本步喂啥
-                 ├── run_batch               (2907)     ← 触发 GPU 前向
-                 └── process_batch_result    (3084)     ← 把结果回流
+                 ├── get_next_batch_to_run   (3148)     ← 决定本步喂啥
+                 ├── run_batch               (3806)     ← 触发 GPU 前向
+                 └── process_batch_result    (4146)     ← 把结果回流
 ```
 
 其他 3000+ 行都是这 5 个函数的展开 + mixin 的辅助代码（disaggregation、PP、tokenizer 控制等）。
@@ -66,7 +66,7 @@ class Scheduler(
 
 ---
 
-## 3. `__init__`：调度器的"出生证"（287-1351）
+## 3. `__init__`：调度器的"出生证"（410-1730）
 
 这一大段 ~1000 行的初始化主要在：
 
@@ -77,7 +77,8 @@ class Scheduler(
    ```python
    self.tree_cache: BasePrefixCache = RadixCache(params)
    ```
-   注意类型是 `BasePrefixCache`，运行时可能根据配置换成 `HiRadixCache`、`ChunkCache`、`MambaRadixCache` 等。
+   注意类型是 `BasePrefixCache`，运行时可能根据配置使用 `UnifiedRadixCache`、
+   `RadixCache`、`ChunkCache` 或 Mamba/混合模型专用 cache。
 5. **建调度策略**：
    ```python
    self.policy = PrefillAdder(...)
@@ -88,12 +89,18 @@ class Scheduler(
    - `self.running_batch: ScheduleBatch` —— 正在 decode 的请求。
    - `self.chunked_req` —— 当前被 chunk-prefill 切碎、还没跑完的请求。
 7. **可选功能**：spec decoding、disaggregation、PP、HiCache 异步线程等。
+8. **观测与负载发布**：KV event publisher 与 runtime-load publisher 分开初始化；
+   后者仅在配置 `--load-publish-endpoint` 时绑定每 scheduler 的 ZMQ PUB socket。
+   `SchedulerLoadPublisher` 从 live queue/KV 状态生成 `LoadStat`，不依赖
+   `--enable-metrics`。入口见
+   [`scheduler.py:2181`](../sglang/python/sglang/srt/managers/scheduler.py) 与
+   [`load_publisher.py:114`](../sglang/python/sglang/srt/managers/scheduler_components/load_publisher.py)。
 
 > 初读时把 `__init__` 当黑盒；第二遍读时再回来按需深入。
 
 ---
 
-## 4. `event_loop_normal`：主循环只有 6 件事（1372-1397）
+## 4. `event_loop_normal`：主循环只有 6 件事（1783+）
 
 ```python
 def event_loop_normal(self):
@@ -138,7 +145,7 @@ def event_loop_normal(self):
 
 ---
 
-## 5. `get_next_batch_to_run`：调度的核心决策（2348+）
+## 5. `get_next_batch_to_run`：调度的核心决策（3112+）
 
 主线（节选）：
 
@@ -198,7 +205,7 @@ prefill 部分提供算力压力，decode 部分提供带宽压力 —— 两者
 
 ---
 
-## 6. `run_batch`：触发 GPU 前向（2907+）
+## 6. `run_batch`：触发 GPU 前向（3770+）
 
 ```python
 def run_batch(self, batch, pp_proxy_tensors=None):
@@ -245,7 +252,7 @@ sequenceDiagram
 
 ---
 
-## 7. `process_batch_result`：回流（3084+）
+## 7. `process_batch_result`：回流（4110+）
 
 主要工作：
 
@@ -346,14 +353,14 @@ def event_loop_normal(self):
 
 | 内容 | 位置 |
 | --- | --- |
-| 进程入口 | [`scheduler.py:3837`](../sglang/python/sglang/srt/managers/scheduler.py)（`run_scheduler_process`） |
-| 类定义 | [`scheduler.py:287`](../sglang/python/sglang/srt/managers/scheduler.py) |
-| `__init__` | [`scheduler.py:297`](../sglang/python/sglang/srt/managers/scheduler.py) |
-| Normal loop | [`scheduler.py:1372`](../sglang/python/sglang/srt/managers/scheduler.py) |
-| Overlap loop | [`scheduler.py:1399`](../sglang/python/sglang/srt/managers/scheduler.py) |
-| `get_next_batch_to_run` | [`scheduler.py:2348`](../sglang/python/sglang/srt/managers/scheduler.py) |
-| `run_batch` | [`scheduler.py:2907`](../sglang/python/sglang/srt/managers/scheduler.py) |
-| `process_batch_result` | [`scheduler.py:3084`](../sglang/python/sglang/srt/managers/scheduler.py) |
+| 进程入口 | [`scheduler.py:5315`](../sglang/python/sglang/srt/managers/scheduler.py)（`run_scheduler_process`） |
+| 类定义 | [`scheduler.py:396`](../sglang/python/sglang/srt/managers/scheduler.py) |
+| `__init__` | [`scheduler.py:410`](../sglang/python/sglang/srt/managers/scheduler.py) |
+| Normal loop | [`scheduler.py:1783`](../sglang/python/sglang/srt/managers/scheduler.py) |
+| Overlap loop | [`scheduler.py:1818`](../sglang/python/sglang/srt/managers/scheduler.py) |
+| `get_next_batch_to_run` | [`scheduler.py:3148`](../sglang/python/sglang/srt/managers/scheduler.py) |
+| `run_batch` | [`scheduler.py:3806`](../sglang/python/sglang/srt/managers/scheduler.py) |
+| `process_batch_result` | [`scheduler.py:4146`](../sglang/python/sglang/srt/managers/scheduler.py) |
 | 调度策略 | [`schedule_policy.py`](../sglang/python/sglang/srt/managers/schedule_policy.py) |
 | ScheduleBatch 定义 | [`schedule_batch.py`](../sglang/python/sglang/srt/managers/schedule_batch.py) |
 | I/O 消息体 | [`io_struct.py`](../sglang/python/sglang/srt/managers/io_struct.py) |
@@ -388,14 +395,14 @@ def event_loop_normal(self):
    - 有 → 优先做 prefill（`get_new_batch_prefill`），把可以塞下的请求 prefill 起来，给 decode 池补血；
    - 没有 → 继续 decode 当前 running_batch（`update_running_batch`）。
    细节：chunked prefill 状态机会把"正在被切片的请求"拆成多步 prefill 分散到多轮；Disagg / DLLM / HiSparse 等特殊模式有额外分支。
-   逻辑入口：[`scheduler.py:2348`](../sglang/python/sglang/srt/managers/scheduler.py)。
+   逻辑入口：[`scheduler.py:3148`](../sglang/python/sglang/srt/managers/scheduler.py)。
    </details>
 
 3. **同 batch 内 prefill + decode 共跑的好处？为什么不分开？**
 
    <details><summary>答案</summary>
 
-   好处：prefill 是 **算力 bound**、decode 是 **带宽 bound**，混在一起算力和带宽都饱和；分开跑则 GPU 在 decode 时算力闲、prefill 时带宽闲，利用率掉 30-50%。
+   好处：prefill 通常更偏 **算力 bound**、decode 通常更偏 **带宽 bound**，混合调度可减少一种资源空闲的时间；具体利用率变化取决于模型、batch 与硬件。
    也是为什么 SGLang / vLLM 都默认开 chunked prefill —— 把长 prompt 切成 4k chunk 塞进 decode batch 边角。
    分开的场景：(a) **P/D 分离**（[`05-distributed/04-disaggregated.md`](../05-distributed/04-disaggregated.md)）—— 当 TTFT 和 TPOT 双 SLO 都极紧时，宁可牺牲利用率换 SLO 可控；(b) 长上下文场景中 prefill 太大压垮 decode 时延，必须分开。
    </details>
@@ -406,7 +413,7 @@ def event_loop_normal(self):
 
    `forward_stream`：跑 ModelWorker.forward（attention + MLP + sampler 等 GPU 计算）。
    `schedule_stream`：跑下一批的 **准备工作**——`init_forward_metadata`（FlashInfer wrapper.plan）、`tree_cache.match_prefix`（device 端张量构造）、KV slot 分配（Triton kernel）。
-   双 stream 让"调度准备" 和 "上一批的 forward" 并行：用 future_map 标记下一批所需张量、靠 stream event 同步。TPOT 能再降 10-15%。
+   双 stream 让"调度准备" 和 "上一批的 forward" 重叠：用 future_map 标记下一批所需张量、靠 stream event 同步。收益取决于准备工作在 iteration 中的占比，应对 overlap 开关做 A/B benchmark。
    单 stream 时这两件事串行，调度准备的几 ms 直接累加进 forward 时延。
    </details>
 
@@ -416,10 +423,10 @@ def event_loop_normal(self):
 
    看几个指标组合：
    - **`cache_hit_rate`**：< 20% → cache miss 多，请求 prefill 都得算完整 prompt，吃光 token budget；
-   - **`prefill_tokens_per_iter`**：接近 `max_prefill_tokens` → budget 已饱和，不是因为 cache miss 而是单纯算不过来；
-   - **`waiting_time_p99`** + **`kv_pool_used`**：KV pool 95%+ 时 evict 频繁，进一步降命中率；
-   - **`new_token` 长度分布**：如果都是大值（4k+），说明长 prompt 多，要么加 max_prefill_tokens 要么加副本。
-   组合判断：cache_hit < 20% 且 prefill_tokens_per_iter < budget → 单纯流量多，扩容；cache_hit 高但 queue 涨 → budget 紧或 KV pool 紧，调参或扩容。
+   - **`sglang:queue_time_seconds`**：排队时间升高说明 scheduler budget 或容量不足；
+   - **`sglang:token_usage`** + **`sglang:kv_evictable_tokens`**：KV pool 紧时 evict 频繁，进一步降低命中率；
+   - **prompt token 长度分布**：长 prompt 多时，评估 `--max-prefill-tokens` 和副本数。
+   组合判断：cache_hit 低且 prompt 吞吐受限 → 扩容或调 budget；cache_hit 高但 queue 涨 → budget、KV pool 或 worker 负载紧张。
    </details>
 
 ---
@@ -431,6 +438,6 @@ def event_loop_normal(self):
 - **横向**：[`05-radix-tree.md`](05-radix-tree.md) — Scheduler 用的 `tree_cache` 的实现细节。
 - **策略**：[`02-core-concepts/03-cache-aware-scheduling.md`](../02-core-concepts/03-cache-aware-scheduling.md) — `schedule_policy.py` 的具体算法。
 - **动手**：[`07-hands-on/03-debug-scheduler.md`](../07-hands-on/03-debug-scheduler.md) — 把上面的 print 套路落到代码。
-- **对比 vLLM**：[`vllm-learning/03-code-walkthrough/02-scheduler.md`](../../vllm/vllm-learning/03-code-walkthrough/02-scheduler.md) —— vLLM v1 调度器走读。
+- **对比 vLLM**：[`vllm-learning/03-code-walkthrough/02-scheduler.md`](https://github.com/jwzheng96/vllm-learning-book/blob/main/03-code-walkthrough/02-scheduler.md) —— vLLM v1 调度器走读。
 
 > 上游源码起点：[`sglang/python/sglang/srt/managers/scheduler.py`](../sglang/python/sglang/srt/managers/scheduler.py)。

@@ -39,7 +39,7 @@ FlashInfer 期望的 KV layout：
   last_page_len[r] = 实际占用第 K_r 个 page 多少 token
 ```
 
-SGLang 的转换发生在 [`flashinfer_backend.py:953`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py) `FlashInferIndicesUpdaterDecode` 里：
+SGLang 的转换发生在 [`flashinfer_backend.py:1520`](../sglang/python/sglang/srt/layers/attention/flashinfer_backend.py) `FlashInferIndicesUpdaterDecode` 里：
 
 ```python
 def update_metadata(self, forward_batch):
@@ -181,11 +181,14 @@ self.workspace_buffer = torch.empty(workspace_size, dtype=torch.uint8, device=de
 [ERROR] flashinfer.plan(...) failed: workspace_size insufficient
 ```
 
-解决：
+当前没有 `--flashinfer-workspace-size` CLI 参数。用环境变量设置字节数：
 
 ```bash
---flashinfer-workspace-size 1073741824     # 1 GB
+SGLANG_FLASHINFER_WORKSPACE_SIZE=1073741824 sglang serve MODEL_PATH ...  # 1 GiB
 ```
+
+默认值当前为 384 MiB；Qwen2/Qwen3/MiMo 等架构会自动提高到 512 MiB，deterministic
+inference 会提高到 2 GiB。手工覆盖前先确认启动错误确实来自 FlashInfer plan。
 
 ```
 [ERROR] CUDA out of memory while capturing graph
@@ -194,7 +197,7 @@ self.workspace_buffer = torch.empty(workspace_size, dtype=torch.uint8, device=de
 可能：
 
 - 太多 graph batch size 同时分配 workspace。
-- 减 `--cuda-graph-bs` 列表。
+- 减 `--cuda-graph-bs-decode` 列表。
 
 ```
 [ERROR] FlashInfer: unsupported head_dim=72
@@ -234,7 +237,7 @@ H100, Llama-3-8B, batch=64 decode, seqlen=2048:
 ```bash
 # 打开 FlashInfer 日志
 export FLASHINFER_LOG_LEVEL=info
-python -m sglang.launch_server ...
+sglang serve MODEL_PATH ...
 
 # 看选了哪些 wrapper / dispatch
 ```
@@ -242,7 +245,7 @@ python -m sglang.launch_server ...
 NSys profile：
 
 ```bash
-nsys profile -o sglang.qdrep python -m sglang.launch_server --model-path ... &
+nsys profile -o sglang.qdrep sglang serve MODEL_PATH ... &
 # 跑一个请求
 nsys-ui sglang.qdrep
 ```
@@ -297,8 +300,8 @@ nsys-ui sglang.qdrep
    <details><summary>答案</summary>
 
    不是立刻加 workspace size——先确认是哪种"不够"：
-   (a) **启动 plan 失败**：日志报 "workspace size insufficient"，直接调大 `--flashinfer-workspace-size`（默认 128 MB → 512 MB 或 1 GB）。
-   (b) **运行时偶发**：大 batch + 长 seq 时不够。要么调大 workspace、要么限 max_running_requests / max_total_tokens。
+   (a) **启动 plan 失败**：日志报 "workspace size insufficient"，用 `SGLANG_FLASHINFER_WORKSPACE_SIZE` 调大并重启。
+   (b) **运行时偶发**：大 batch + 长 seq 时不够。要么调大环境变量、要么限制 `--max-running-requests` / `--max-total-tokens`。
    (c) **OOM 看似 workspace 问题**：可能是 KV pool + workspace 加起来溢出，要降 `--mem-fraction-static`。
    再三确认是 workspace 不够后再调大，否则挤压 KV pool 反而吞吐降。
    </details>

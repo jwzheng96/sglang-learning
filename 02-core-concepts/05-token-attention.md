@@ -1,14 +1,14 @@
 # Token Attention：细粒度 KV 管理 vs Page 级别
 
-> **谁该读这一篇？** 想搞清"为什么 SGLang 默认 page_size=1，vLLM 默认 16"的工程师；要做 attention backend / memory pool 改造的开发者。
+> **谁该读这一篇？** 想搞清 SGLang 如何在 token-level 与 paged KV 分配之间切换的工程师；要做 attention backend / memory pool 改造的开发者。
 > **前置阅读：** [`01-radix-attention.md`](01-radix-attention.md)、[`00-prerequisites.md`](../01-overview/00-prerequisites.md) §4。
 > **耗时：** 30 分钟
 > **学完能：**
 > 1. 把 KV cache 的物理布局画出来（slot / page / block）；
 > 2. 对比 token-level（SGLang）和 page-level（vLLM）的代价/收益矩阵；
-> 3. 解释为什么 SGLang 选 page_size=1 仍能跑得快（FlashInfer cascade kernel）；
+> 3. 解释常见 `page_size=1` 路径与大页 backend 的取舍；
 > 4. 看到 KV 显存使用情况，能判断碎片是不是问题；
-> 5. 在 [`memory_pool.py`](../sglang/python/sglang/srt/mem_cache/memory_pool.py) 和 [`allocator.py`](../sglang/python/sglang/srt/mem_cache/allocator.py) 里找到对应的实现。
+> 5. 在 [`memory_pool.py`](../sglang/python/sglang/srt/mem_cache/memory_pool.py) 和 [`allocator/`](../sglang/python/sglang/srt/mem_cache/allocator/) 里找到对应的实现。
 
 ---
 
@@ -32,18 +32,18 @@ GPU 显存 (KV pool):
 
 ## 2. 两种粒度
 
-| 维度 | Page-level（vLLM 默认 16） | Token-level（SGLang 默认 1） |
+| 维度 | Page-level（例如 page=16） | Token-level（page=1） |
 | --- | --- | --- |
 | 一个物理单元包多少 token | 16 | 1 |
 | 索引表项数 | ceil(seq_len / 16) | seq_len |
 | 分配单元 | 一次分 16 token 的 page | 一次分 1 token 的 slot |
-| 碎片 | 少（只在尾部不到 16 token） | 略多（每个请求都有零头） |
+| 内部碎片 | 最后一页可能留空 slot | 无页尾浪费 |
 | 前缀命中精度 | 必须 16 倍数 | 任意 token |
-| Attention kernel 适配 | 标准 paged kernel | FlashInfer 的 cascade 系列 |
+| Attention kernel 适配 | backend 必须支持相应 page size / layout | backend 必须支持 page table indirection；cascade 可进一步复用共享 prefix |
 
 ---
 
-## 3. SGLang 默认 page_size=1 的代价
+## 3. `page_size=1` 的代价
 
 ### 3.1 索引表更大
 
@@ -65,7 +65,9 @@ FlashInfer 提供这类 kernel：
 - `BatchDecodeWithPagedKVCacheWrapper`
 - `MultiLevelCascadeAttentionWrapper` —— 处理 RadixTree 的共享 prefix。
 
-SGLang 默认 attention backend 就是 FlashInfer，所以 token-level 不是问题。
+SGLang 会根据平台、模型与显式 backend 解析 attention backend 和 page size；常见 CUDA 配置可走
+FlashInfer，但 Blackwell、ROCm、NPU 和特定模型可能解析到其他 backend 或强制 16 / 64 / 128 等页大小。
+因此不要把“默认永远是 FlashInfer + page=1”当成跨平台契约，应以 `/server_info` 和启动日志为准。
 
 ### 3.3 一些 kernel 的内部最小粒度
 
@@ -77,7 +79,7 @@ FlashInfer 内部 tile size 通常是 16 或 32（warp 大小相关）。
 ## 4. SGLang 也支持 page_size > 1
 
 ```bash
-python -m sglang.launch_server --page-size 16
+sglang serve MODEL_PATH --page-size 16
 ```
 
 什么时候开：
@@ -91,13 +93,14 @@ python -m sglang.launch_server --page-size 16
 - 命中粒度变 16，可能丢一些 token 级匹配机会。
 - RadixCache 内部要"page 对齐"，分裂操作变粗。
 
-默认 page=1 在大多数 chat / agent 场景最优。
+不要只凭 workload 名称选页大小；先接受当前 backend 的解析结果，仅在命中粒度、索引开销或 kernel
+约束明确时覆盖，并对 TTFT、TPOT、吞吐与可用 KV tokens 做 A/B benchmark。
 
 ---
 
-## 5. `MHATokenToKVPool` 类（797+）
+## 5. `MHATokenToKVPool` 类（1804+）
 
-源码：[`memory_pool.py:797`](../sglang/python/sglang/srt/mem_cache/memory_pool.py)。
+源码：[`memory_pool.py:1804`](../sglang/python/sglang/srt/mem_cache/memory_pool.py)。
 
 ```python
 class MHATokenToKVPool(KVCache):
@@ -133,11 +136,11 @@ class MHATokenToKVPool(KVCache):
 
 ---
 
-## 6. `TokenToKVPoolAllocator`：slot 分配（121+）
+## 6. `TokenToKVPoolAllocator`：slot 分配（28+）
 
-源码：[`allocator.py:121`](../sglang/python/sglang/srt/mem_cache/allocator.py)。
+源码：[`allocator/token.py:28`](../sglang/python/sglang/srt/mem_cache/allocator/token.py)。抽象接口在 [`allocator/base.py:27`](../sglang/python/sglang/srt/mem_cache/allocator/base.py)。
 
-职责：维护一个 "哪些 slot 空着" 的位图，分配/释放。
+职责：维护空闲 slot / page id 张量并完成分配、释放。
 
 ```python
 class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
@@ -154,53 +157,45 @@ class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         ...
 ```
 
-两种关键 alloc 路径：
+两种关键使用场景：
 
-- **`alloc_extend`**：prefill 时一次分配新 prompt 长度个 slot（[`alloc_extend_kernel`](../sglang/python/sglang/srt/mem_cache/allocator.py)，241）。
-- **`alloc_decode`**：decode 时每步分 1 个 slot（[`alloc_decode_kernel`](../sglang/python/sglang/srt/mem_cache/allocator.py)，327）。
+- **extend / prefill**：一次需要一批新 token slot。
+- **decode**：每个运行请求通常再需要一个 token slot。
 
-两种路径都是 **Triton kernel**，因为分配次数高、Python 实现会成瓶颈。
+`TokenToKVPoolAllocator.alloc()` 直接从 `free_pages` 张量切出任意 slot id；
+`PagedTokenToKVPoolAllocator` 才有 page-aware 的 `alloc_extend` / `alloc_decode` Triton kernel。
 
 ---
 
-## 7. 碎片问题
+## 7. 空闲表与分配失败
 
-Token-level + 高 churn（请求频繁来去）会让 free pool 变得"零碎"：
+请求频繁来去会让空闲 id 顺序变化：
 
 ```
 free slot 分布: 100, 101, 105, 109, 200-250, 400, ...
 ```
 
-如果你需要分配 64 个连续 slot 给一个新 prompt，可能找不到。
+token allocator 不要求这 64 个 slot 物理连续：只要 `available_size()` 足够，单纯的外部“不连续”
+不会导致分配失败。启用排序时，释放项先进入 `release_pages`，需要时由
+`merge_and_sort_free()` 合并排序；attention 通过索引间接访问。
 
-SGLang 的处理：
-
-- `alloc_extend_kernel` 允许**非连续**分配——不要求 slot 连续，只要够数就行。
-- 真正算 attention 时通过 page table 间接访问，连续不连续不影响正确性。
-
-但有性能影响：
-
-- 内存访问 locality 变差，attention kernel 的 L2 cache 命中率掉。
-- 实际测得在重碎片场景下 TPOT 涨 5-10%。
-
-**对策**：
-
-- 定期 `flush_cache`（[`flush_cache.py`](../sglang/python/sglang/srt/mem_cache/flush_cache.py)）。
-- 监控 `free pool fragmentation rate`。
-- 严重时考虑加大 page_size（牺牲粒度换 locality）。
+真正的分配压力来自可用 token / page 总量不足，或某个 page-aware / backend 约束不满足。
+当前没有 `fragmentation_rate` Prometheus 指标；联合观察 `sglang:kv_available_tokens`、
+`sglang:kv_evictable_tokens`、`sglang:kv_used_tokens`、retraction / eviction 日志和 TPOT。
+不要把定期 `flush_cache` 或重启当 allocator 正常运行的必要条件。
 
 ---
 
-## 8. PagedAttention vs Token Attention 性能对比（粗略）
+## 8. PagedAttention vs Token Attention 选型
 
-| workload | vLLM (page=16) | SGLang (page=1) |
+| workload 特征 | 较大 page | page=1 |
 | --- | --- | --- |
-| 单轮独立请求 | baseline | -1% ~ +1% |
-| 短 prompt 高 QPS | baseline | +3% (碎片代价显现) |
-| 长 system prompt 共享 | baseline | +20% (token-level 命中精确) |
-| Agent 多分支 | baseline | +50% (cascade kernel + fork) |
+| 前缀几乎不复用 | 索引更小，可能匹配某些 backend 的高效布局 | 命中粒度优势用不上 |
+| 长共享前缀、尾部边界不齐 | 会丢掉未满一页的匹配机会 | 命中精确到 token |
+| backend 强制大页 | 按 backend 要求配置 | 不可用或会在参数解析时被覆盖 |
+| 大量分支共享 prefix | 仍可复用完整页 | 细粒度 radix 分裂更灵活；是否更快取决于 kernel |
 
-实际跑出来差距大小取决于具体 workload。但一个稳定的判断：**前缀复用 + 分支越多，SGLang token-level 优势越大**。
+实际差距取决于 backend、模型、序列长度和复用边界，必须实测。
 
 ---
 
@@ -213,35 +208,36 @@ curl http://localhost:30000/metrics | grep -E "kv_pool|memory_pool|cache_hit"
 会看到：
 
 ```
-sglang:kv_pool_used_size{...}        # 占用 slot 数
-sglang:kv_pool_total_size{...}       # 总 slot 数
+sglang:kv_used_tokens{...}           # 活跃 KV slot 数
+sglang:max_total_num_tokens{...}     # 配置后的设备 KV token 上限
+sglang:kv_available_tokens{...}      # 当前可用 KV token
 sglang:cache_hit_rate{...}           # 命中率
 ```
 
-`used_size / total_size` 是占用率，正常 50-90%。
-持续接近 100% 说明 KV pool 偏紧、evict 频繁。
+`kv_used_tokens / max_total_num_tokens` 可作为占用率近似；具体健康区间取决于 workload。
+若占用持续接近上限且 `kv_evictable_tokens` 很少，说明 KV pool 偏紧或活动请求锁定了大量页。
 
 ---
 
 ## 10. 小结
 
-- SGLang 默认 token-level（page_size=1）；vLLM 默认 16。
+- SGLang 的 page size 由平台、模型与 backend 解析；常见路径可为 1，也有 16 / 64 / 128 等强制值。
 - Token-level：命中粒度精确，但索引表大、对 attention kernel 要求高。
 - FlashInfer 的 paged + cascade kernel 是 SGLang 选 token-level 的底气。
-- Allocator 用 Triton kernel 加速分配，支持非连续 slot。
+- Token allocator 用 GPU tensor free list 支持非连续 slot；page-aware extend 分配等批量路径使用 Triton kernel。
 - 实际性能取决于 workload，前缀复用 + 分支多则 SGLang 优势明显。
 
 ---
 
 ## 11. 自检
 
-1. **SGLang 默认 page=1 比 vLLM 默认 page=16 的代价 / 收益矩阵？**
+1. **`page=1` 与 `page=16` 的代价 / 收益矩阵？**
 
    <details><summary>答案</summary>
 
    **收益**：(a) 命中粒度精确到 1 token，前缀复用率高的业务能 100% 命中；(b) 显存碎片少（不需要为凑整 16 token 浪费尾部）；(c) fork 共享精确到 token 级。
-   **代价**：(a) 索引表项数 16×（4096 token = 4096 项 vs 256 项），但只占 KB 级显存可忽略；(b) Attention kernel 必须支持非连续 K/V indirection（FlashInfer 是这条路径的现实依赖）；(c) 内存访问局部性略差，attention kernel 实际仍按 16 token tile 访问，但 SGLang 分配时尽量让同请求 slot 连续，减少损失。
-   实测多分支 / 高复用场景下 page=1 的 token-level 命中能比 page=16 快 20-50%。
+   **代价**：(a) 索引表项数 16×（4096 token = 4096 项 vs 256 项）；(b) Attention kernel 必须支持细粒度 K/V indirection；(c) 某些 backend / layout 只支持更大页。
+   具体性能不能由页大小单独推出，应对当前 backend 和请求分布实测。
    </details>
 
 2. **为什么 token-level 需要 FlashInfer cascade kernel？**
@@ -250,33 +246,32 @@ sglang:cache_hit_rate{...}           # 命中率
 
    token-level 时 K/V 物理布局是按 slot id 散落的（非连续），经典 attention kernel 要求 K/V 是连续矩阵，需要先 gather 拼起来，慢且费显存。
    FlashInfer 的 paged attention kernel 内置 page table indirection（按 indices 间接访问 K/V），不需要 gather；cascade kernel 进一步把 shared prefix 的 K/V 只读一次给 N 个 Q 用，token-level 才能高效跑。
-   退路：用 Triton 后端也能跑，但比 FlashInfer 慢 15-30%。
+   Triton 等其他 backend 也可能支持相应布局；谁更快取决于模型、硬件、batch 和序列长度。
    </details>
 
-3. **KV pool 碎片严重时会怎么表现？怎么处理？**
+3. **free slot 不连续时会不会出现“总量够但分配失败”？怎么观察？**
 
    <details><summary>答案</summary>
 
-   表现：(a) `available_size()` 看似足够但 `alloc_extend` 失败（找不到足够槽位）；(b) attention kernel L2 cache 命中率掉，TPOT 涨 5-10%；(c) 长时间运行后吞吐缓降。
-   处理：(a) 调用 `flush_cache`（[`flush_cache.py`](../sglang/python/sglang/srt/mem_cache/flush_cache.py)）强制清空 RadixCache + 重整 free pool；(b) 监控 `fragmentation_rate` 指标；(c) 严重时改用 `page_size > 1` 牺牲粒度换 locality；(d) 业务流量平稳后定期重启副本（K8s rollout 配合 PDB）。
+   见 §7：token allocator 使用任意 slot id，不要求连续；关注可用 token 总量、retraction / eviction 和端到端 TPOT，而不是不存在的 fragmentation 指标。
    </details>
 
 4. **MLA 模型在 SGLang 里用哪个 KV pool 子类？为什么？**
 
    <details><summary>答案</summary>
 
-   `MLATokenToKVPool`（[`memory_pool.py:1631`](../sglang/python/sglang/srt/mem_cache/memory_pool.py)）。
+   `MLATokenToKVPool`（[`memory_pool.py:4056`](../sglang/python/sglang/srt/mem_cache/memory_pool.py)）。
    原因：MLA（Multi-head Latent Attention）把 K 和 V 压缩到一个**共享低维 latent 空间**，物理上不再是 `[num_kv_heads, head_dim]` 而是 `[latent_dim]`。普通 MHATokenToKVPool 的张量形状不适配。
    DeepSeek-V3 用 `DSATokenToKVPool`（MLA 的 sparse 变体）。所有 MLA 系列都得用 `flashinfer-mla` 或 `flashmla` attention backend 配套。
    </details>
 
-5. **`alloc_extend_kernel` 为什么用 Triton 实现而不是 Python？**
+5. **什么时候会使用 `alloc_extend_kernel`？**
 
    <details><summary>答案</summary>
 
-   分配调用频率极高：prefill batch 每请求 1 次 + decode 每步 batch_size 次。批量大时 Python 实现里的循环、tensor 索引、bitmap 操作会成为 CPU 瓶颈（per-call 0.5 ms 看似小，但 1000 QPS 下累积成 ms 级延迟）。
-   Triton kernel 把"在 free 位图里找 N 个连续 / 散落 slot"这件事 fuse 成单个 GPU kernel，几 μs 完成，无 CPU-GPU 同步。
-   PyTorch 调度时 Python 调用 Triton 一次，结果直接在 GPU 上可用，不必拷回 CPU。
+   `PagedTokenToKVPoolAllocator` 的 page-aware `alloc_extend` / `alloc_decode` 使用 Triton kernel，在 GPU 上根据
+   page table 和 free-page 张量批量生成索引；普通 `TokenToKVPoolAllocator.alloc()` 则直接切分 free slot tensor。
+   具体路径由 page size、backend 和 KV pool 类型决定。
    </details>
 
 ---
@@ -286,6 +281,6 @@ sglang:cache_hit_rate{...}           # 命中率
 - [`03-code-walkthrough/05-radix-tree.md`](../03-code-walkthrough/05-radix-tree.md) — 上面 RadixCache 的实现细节。
 - [`03-code-walkthrough/06-attention-backends.md`](../03-code-walkthrough/06-attention-backends.md) — FlashInfer 怎么吃 token-level KV。
 - [`04-optimizations/01-flashinfer.md`](../04-optimizations/01-flashinfer.md) — Cascade Inference 原理。
-- 源码：[`memory_pool.py`](../sglang/python/sglang/srt/mem_cache/memory_pool.py)、[`allocator.py`](../sglang/python/sglang/srt/mem_cache/allocator.py)。
+- 源码：[`memory_pool.py`](../sglang/python/sglang/srt/mem_cache/memory_pool.py)、[`allocator/`](../sglang/python/sglang/srt/mem_cache/allocator/)。
 
 > 上游源码：[`sglang/python/sglang/srt/mem_cache/`](../sglang/python/sglang/srt/mem_cache/)。

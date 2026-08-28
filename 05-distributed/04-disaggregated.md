@@ -72,8 +72,9 @@ disaggregation/
 ├── prefill.py                   ← Prefill 节点主体
 ├── decode_kvcache_offload_manager.py
 ├── decode_schedule_batch_mixin.py
-├── encode_server.py             ← Encoder 单独分离（多模态）
-├── encode_grpc_server.py
+├── encoder/server.py            ← Encoder 单独分离（多模态）
+├── encoder/http_server.py
+├── encoder/grpc_server.py
 ├── common/
 └── fake/                        ← 测试用 mock
 ```
@@ -82,15 +83,13 @@ disaggregation/
 
 ```bash
 # Prefill 节点
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2.5-72B-Instruct \
+sglang serve Qwen/Qwen2.5-72B-Instruct \
     --disaggregation-mode prefill \
     --disaggregation-bootstrap-port 8998 \
     --tp 8 --port 30000
 
 # Decode 节点
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2.5-72B-Instruct \
+sglang serve Qwen/Qwen2.5-72B-Instruct \
     --disaggregation-mode decode \
     --disaggregation-bootstrap-port 8998 \
     --tp 8 --port 30001
@@ -130,6 +129,18 @@ T4: Decode 边接收边开始 decode（pipeline）
 
 注意 **T3-T4 可以 pipeline**：第一层 KV 收到了就开始算第一层 decode，不需要全部收完。
 这把 KV transfer 的"等待"折叠进 decode 自身的 forward 时间，TTFT 影响 < 50ms。
+
+### 4.3 MORI 的当前控制面
+
+MORI 后端现在与其他 P/D transport 共用 `TransferKVChunk`：prefill 将 chunk 放进按
+room 分片的队列，worker 等待可选 CUDA event 后提交 RDMA。每个 room 统一收敛为
+成功或失败；超时、传输错误、worker 异常以及已经 abort/failed 的 room 都走同一
+结论路径，Decode 端状态只通知一次。这样避免“某个 chunk 已失败，最后一个 chunk
+又发送成功”造成重复或互相矛盾的通知。
+
+源码：[`common/utils.py:18`](../sglang/python/sglang/srt/disaggregation/common/utils.py)、
+[`mori/conn.py:449`](../sglang/python/sglang/srt/disaggregation/mori/conn.py)、
+[`mori/conn.py:519`](../sglang/python/sglang/srt/disaggregation/mori/conn.py)。
 
 ---
 
@@ -192,19 +203,17 @@ Router 维护"哪个 D_j 当前空闲度高"的状态，做配对。
 
 ```bash
 # Encoder 节点
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2-VL-72B-Instruct \
+sglang serve Qwen/Qwen2-VL-72B-Instruct \
     --encoder-only \
     --port 30100
 
 # Decoder 节点
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2-VL-72B-Instruct \
+sglang serve Qwen/Qwen2-VL-72B-Instruct \
     --disaggregation-mode decode \
     --port 30000
 ```
 
-源码：[`encode_server.py`](../sglang/python/sglang/srt/disaggregation/encode_server.py)、[`encode_grpc_server.py`](../sglang/python/sglang/srt/disaggregation/encode_grpc_server.py)。
+源码：[`encoder/server.py`](../sglang/python/sglang/srt/disaggregation/encoder/server.py)、[`encoder/http_server.py`](../sglang/python/sglang/srt/disaggregation/encoder/http_server.py)、[`encoder/grpc_server.py`](../sglang/python/sglang/srt/disaggregation/encoder/grpc_server.py)。
 
 收益：图像处理用专用 ViT 节点（不需大显存），decoder 节点专注 LLM。
 
@@ -213,10 +222,10 @@ python -m sglang.launch_server \
 ## 9. 监控指标
 
 ```
-sglang:disagg_prefill_to_decode_latency_ms     # KV 传输 + 握手耗时
-sglang:disagg_kv_transfer_throughput_gb_s
-sglang:disagg_prefill_queue_size
-sglang:disagg_decode_queue_size
+sglang:kv_transfer_latency_ms                  # KV 传输 + 握手耗时
+sglang:kv_transfer_speed_gb_s                  # KV 传输速度
+sglang:num_prefill_bootstrap_queue_reqs        # prefill bootstrap 队列
+sglang:num_decode_transfer_queue_reqs         # decode transfer 队列
 ```
 
 健康：
@@ -315,6 +324,6 @@ sglang:disagg_decode_queue_size
 - [`08-production-deployment/07-router.md`](../08-production-deployment/07-router.md) — Router 配合。
 - [`08-production-deployment/05-incident-playbook.md`](../08-production-deployment/05-incident-playbook.md) — 故障排查。
 - 源码：[`srt/disaggregation/`](../sglang/python/sglang/srt/disaggregation/)。
-- 横向对比：[`vllm-learning/05-distributed/02-disaggregated.md`](../../vllm/vllm-learning/05-distributed/02-disaggregated.md)。
+- 横向对比：[`vllm-learning/05-distributed/02-disaggregated.md`](https://github.com/jwzheng96/vllm-learning-book/blob/main/05-distributed/02-disaggregated.md)。
 
 > 上游源码：[`sglang/python/sglang/srt/disaggregation/`](../sglang/python/sglang/srt/disaggregation/)。

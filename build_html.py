@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import markdown
 from markdown.extensions.codehilite import CodeHiliteExtension
@@ -36,6 +37,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 SRC = Path(os.environ.get("SGLANG_LEARNING_SRC", SCRIPT_DIR))
 # Default to ./_site/ inside the repo (gitignored), suitable for GitHub Pages.
 DST = Path(os.environ.get("SGLANG_LEARNING_DST", SCRIPT_DIR / "_site"))
+REPOSITORY_URL = "https://github.com/jwzheng96/sglang-learning"
+UPSTREAM_URL = "https://github.com/sgl-project/sglang"
 
 SECTIONS = [
     "01-overview",
@@ -1052,11 +1055,67 @@ def estimate_reading_minutes(raw_md: str) -> int:
     return max(1, round(minutes))
 
 
-_md_link_pattern = re.compile(r'(href|src)="([^"#]+?)\.md(#[^"]*)?"')
+_local_url_pattern = re.compile(r'(?P<attr>href|src)="(?P<url>[^"]+)"')
 
 
-def rewrite_md_links(html: str) -> str:
-    return _md_link_pattern.sub(lambda m: f'{m.group(1)}="{m.group(2)}.html{m.group(3) or ""}"', html)
+def rewrite_local_urls(
+    html: str,
+    source_path: Path,
+    output_path: Path,
+    files: list[tuple[str, Path]],
+) -> str:
+    """Keep generated links pointing at accessible, versioned resources.
+
+    Tutorial Markdown targets are mapped to their generated HTML pages. Other
+    repository files go to GitHub; SGLang source links are pinned to the exact
+    submodule commit declared by README so line-number citations cannot drift.
+    """
+    generated_pages = {
+        path.resolve(): DST / f"{rel}.html"
+        for rel, path in files
+    }
+    baseline_match = re.search(
+        r"子模块的 `([0-9a-f]{40})`",
+        (SRC / "README.md").read_text(encoding="utf-8"),
+    )
+    upstream_ref = baseline_match.group(1) if baseline_match else "main"
+    upstream_root = (SRC / "sglang").resolve()
+
+    def github_url(base: str, ref: str, target: Path, root: Path) -> str:
+        relative = target.relative_to(root).as_posix()
+        kind = "tree" if target.is_dir() else "blob"
+        return f"{base}/{kind}/{ref}/{quote(relative)}"
+
+    def repl(match: re.Match) -> str:
+        url = _html.unescape(match.group("url"))
+        parsed = urlsplit(url)
+        if parsed.scheme or parsed.netloc or not parsed.path or parsed.path.startswith("/"):
+            return match.group(0)
+
+        source_target = (source_path.parent / unquote(parsed.path)).resolve()
+        generated_target = generated_pages.get(source_target)
+        if generated_target is not None:
+            rewritten_path = os.path.relpath(generated_target, output_path.parent)
+            rewritten = urlunsplit(
+                ("", "", rewritten_path, parsed.query, parsed.fragment)
+            )
+        elif source_target == upstream_root or upstream_root in source_target.parents:
+            rewritten = github_url(
+                UPSTREAM_URL, upstream_ref, source_target, upstream_root
+            )
+            rewritten = urlunsplit(
+                (*urlsplit(rewritten)[:3], parsed.query, parsed.fragment)
+            )
+        elif source_target == SRC or SRC in source_target.parents:
+            rewritten = github_url(REPOSITORY_URL, "main", source_target, SRC)
+            rewritten = urlunsplit(
+                (*urlsplit(rewritten)[:3], parsed.query, parsed.fragment)
+            )
+        else:
+            return match.group(0)
+        return f'{match.group("attr")}="{_html.escape(rewritten, quote=True)}"'
+
+    return _local_url_pattern.sub(repl, html)
 
 
 def add_three_line_class(html: str) -> str:
@@ -1223,6 +1282,7 @@ def convert_one(rel: str, path: Path, files: list[tuple[str, Path]]) -> str:
     css_depth = rel.count("/")
     css_link = ("../" * css_depth) + "style.css"
     root_prefix = "../" * css_depth
+    output_path = DST / f"{rel}.html"
 
     raw = path.read_text(encoding="utf-8")
     raw_no_mermaid, mermaid_blocks = extract_mermaid_blocks(raw)
@@ -1242,7 +1302,7 @@ def convert_one(rel: str, path: Path, files: list[tuple[str, Path]]) -> str:
     body = md.convert(raw_normalized)
     body = reinsert_math_blocks(body, math_blocks)
     body = reinsert_mermaid_blocks(body, mermaid_blocks)
-    body = rewrite_md_links(body)
+    body = rewrite_local_urls(body, path, output_path, files)
     body = add_three_line_class(body)
     body = tag_lesson_meta_blockquotes(body)
 

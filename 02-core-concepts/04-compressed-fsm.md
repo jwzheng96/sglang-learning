@@ -161,20 +161,21 @@ decode 过程：
 
 ---
 
-## 5. 后端选择：4 种 grammar backend
+## 5. 后端选择：grammar backend
 
-SGLang 默认是自家压缩 FSM，但也集成了第三方：
+SGLang 当前默认 grammar backend 是 `xgrammar`，也集成了 Outlines、LLGuidance 等后端：
 
 | 后端 | 文件 | 优势 | 劣势 |
 | --- | --- | --- | --- |
 | **outlines + 压缩 FSM** | [`outlines_backend.py`](../sglang/python/sglang/srt/constrained/outlines_backend.py) + [`outlines_jump_forward.py`](../sglang/python/sglang/srt/constrained/outlines_jump_forward.py) | jump-ahead 强，简单 schema 极快 | 复杂 schema 编译慢 |
 | **xgrammar** | [`xgrammar_backend.py`](../sglang/python/sglang/srt/constrained/xgrammar_backend.py) | 编译快，mask 算得快 | jump-ahead 较弱 |
 | **llguidance** | [`llguidance_backend.py`](../sglang/python/sglang/srt/constrained/llguidance_backend.py) | Microsoft 出品，支持复杂 grammar（CFG） | 中文 / 多字节字符支持需注意 |
-| **reasoner_grammar** | [`reasoner_grammar_backend.py`](../sglang/python/sglang/srt/constrained/reasoner_grammar_backend.py) | reasoning 模型专用（think 标签等） | 场景特化 |
+| **reasoner_grammar** | [`reasoner_grammar_backend.py`](../sglang/python/sglang/srt/constrained/reasoner_grammar_backend.py) | reasoning 模型专用（think 标签等） | 由 reasoning parser 组合使用，不是当前 CLI 内置 choice |
 
 选择策略：
 
-- **简单 JSON**：默认 outlines + jump-ahead 即可。
+- **默认路径**：`xgrammar`；先用它建立基线。
+- **简单 JSON / 大量固定字面量**：可评估 `outlines` + jump-ahead。
 - **复杂深嵌 JSON / 长字符串字段**：xgrammar 更稳。
 - **需要 CFG（不只是 regex）**：llguidance。
 - **DeepSeek-R1 / QwQ 这类带 think 的模型**：reasoner_grammar。
@@ -182,7 +183,7 @@ SGLang 默认是自家压缩 FSM，但也集成了第三方：
 切换：
 
 ```bash
-python -m sglang.launch_server --grammar-backend xgrammar
+sglang serve MODEL_PATH --grammar-backend xgrammar
 ```
 
 ---
@@ -270,7 +271,7 @@ SGLang 压缩 FSM 在"高 jump"场景下能比无约束**更快**（因为 jump 
 
 ```bash
 # 加 grammar 调试日志
-SGLANG_GRAMMAR_LOG_LEVEL=debug python -m sglang.launch_server ...
+SGLANG_GRAMMAR_LOG_LEVEL=debug sglang serve MODEL_PATH ...
 ```
 
 看 log 里：

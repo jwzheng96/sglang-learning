@@ -75,8 +75,8 @@ Token 3 (GPU 1) ─── router 选了 expert  5 (在 GPU 0) ─── 发到 G
 1. **dispatch**：把 token hidden 发到对应 expert 的卡。
 2. **combine**：experts 算完输出，把结果发回 token 原卡。
 
-AllToAll 在 NVLink 带宽下（每对卡 600 GB/s）通常不是瓶颈；
-跨节点时（IB 400 Gb/s）变成主要瓶颈。
+AllToAll 在 NVLink 带宽下通常不是瓶颈；跨节点时，链路带宽和拓扑往往会使它成为主要瓶颈。
+文中的 600 GB/s、400 Gb/s 等数值只是特定硬件链路的量级示例，不能当作 SGLang 的性能保证。
 
 ---
 
@@ -88,7 +88,7 @@ AllToAll 在 NVLink 带宽下（每对卡 600 GB/s）通常不是瓶颈；
 
 | 后端 | 文件 | 强在 |
 | --- | --- | --- |
-| **DeepEP** | [`deepep_waterfill.py`](../sglang/python/sglang/srt/layers/moe/deepep_waterfill.py) | DeepSeek 团队开源，AllToAll 优化极致 |
+| **DeepEP / Waterfill** | [`token_dispatcher/deepep.py`](../sglang/python/sglang/srt/layers/moe/token_dispatcher/deepep.py)、[`waterfill.py`](../sglang/python/sglang/srt/layers/moe/waterfill.py) | AllToAll 与 shared-expert 负载平衡 |
 | **Fused MoE Triton** | [`fused_moe_triton/`](../sglang/python/sglang/srt/layers/moe/fused_moe_triton/) | 通用，Triton 实现 |
 | **Cutlass MoE** | [`cutlass_moe.py`](../sglang/python/sglang/srt/layers/moe/cutlass_moe.py) | Cutlass 算子 |
 | **FlashInfer TRT-LLM MoE** | [`flashinfer_trtllm_moe.py`](../sglang/python/sglang/srt/layers/moe/flashinfer_trtllm_moe.py) | FlashInfer 集成 |
@@ -99,7 +99,7 @@ DeepEP 是 DeepSeek-V3 / Qwen3-MoE 的最佳搭档；其它后端在不同硬件
 切换：
 
 ```bash
---moe-backend deepep
+--ep-size 8 --moe-a2a-backend deepep
 ```
 
 ---
@@ -109,11 +109,10 @@ DeepEP 是 DeepSeek-V3 / Qwen3-MoE 的最佳搭档；其它后端在不同硬件
 典型 8 卡 H100 (1 节点)：
 
 ```bash
-python -m sglang.launch_server \
-    --model-path deepseek-ai/DeepSeek-V3 \
+sglang serve deepseek-ai/DeepSeek-V3 \
     --tp 8 \
-    --enable-ep-moe \
-    --moe-backend deepep \
+    --ep-size 8 \
+    --moe-a2a-backend deepep \
     --quantization fp8 \
     --max-running-requests 256
 ```
@@ -122,18 +121,18 @@ python -m sglang.launch_server \
 
 ```bash
 # 节点 1, rank 0-7
-python -m sglang.launch_server \
-    --model-path deepseek-ai/DeepSeek-V3 \
+sglang serve deepseek-ai/DeepSeek-V3 \
     --tp 16 \
-    --enable-ep-moe \
+    --ep-size 16 \
+    --moe-a2a-backend deepep \
     --dist-init-addr <head_node_ip>:5000 \
     --nnodes 2 --node-rank 0
 
 # 节点 2, rank 8-15
-python -m sglang.launch_server \
-    --model-path deepseek-ai/DeepSeek-V3 \
+sglang serve deepseek-ai/DeepSeek-V3 \
     --tp 16 \
-    --enable-ep-moe \
+    --ep-size 16 \
+    --moe-a2a-backend deepep \
     --dist-init-addr <head_node_ip>:5000 \
     --nnodes 2 --node-rank 1
 ```
@@ -192,7 +191,8 @@ DeepEP 的几个核心 trick：
 - **Token sorting**：对要发到同一目标 GPU 的 token 排序，减少零散 send。
 - **Fine-grained pipeline**：dispatch 和 expert 计算重叠。
 
-效果：DeepEP AllToAll 比 NCCL ncclAllToAll 快 1.5-2×。
+在匹配的硬件和 workload 上，DeepEP AllToAll 可比 NCCL `ncclAllToAll` 更快；具体倍数
+取决于 token 数、消息大小、拓扑和 overlap，不能脱离基准测试引用固定 1.5-2×。
 
 ---
 
@@ -217,15 +217,15 @@ attention 用 TP，MoE 用 EP，路由分两套通信。
 ## 9. 监控指标
 
 ```
-sglang:moe_expert_load{expert_id="x", ...}     # 每 expert 被选次数
-sglang:moe_alltoall_latency_ms                 # AllToAll 时延
-sglang:moe_imbalance_ratio                     # 最忙 expert / 平均
+sglang:eplb_balancedness{...}                   # EPLB 均衡度
+sglang:forward_execution_seconds_total{...}    # forward 执行累计时间
+sglang:estimated_flops_per_gpu_total{...}      # 每 GPU 估算 FLOPs
 ```
 
 健康范围：
 
-- imbalance_ratio < 2.0
-- alltoall_latency < 30% 单层耗时
+- 以 `sglang:eplb_balancedness` 的历史基线为准，持续下降才需要干预；
+- 将通信时间与 `sglang:forward_execution_seconds_total` 的变化一起比较。
 
 ---
 
@@ -246,7 +246,7 @@ sglang:moe_imbalance_ratio                     # 最忙 expert / 平均
 - 三种并行：TP（切 expert 内部）、EP（按 expert 分布）、DP（副本）。
 - SGLang 支持 DeepEP / Fused Triton / Cutlass / FlashInfer TRT-LLM 多种后端。
 - DeepSeek-V3 推荐 EP=8 + DeepEP 后端 + EPLB 均衡。
-- 监控 imbalance_ratio 和 alltoall_latency。
+- 监控 `sglang:eplb_balancedness`、forward 执行时间和通信 profiler；当前没有通用的 `imbalance_ratio`/`alltoall_latency` 指标。
 
 ---
 
@@ -259,7 +259,7 @@ sglang:moe_imbalance_ratio                     # 最忙 expert / 平均
    **TP**：每卡装所有 experts 的列切片。优势：与 dense 部分统一，AllReduce 通信简单。劣势：每卡都装全部 expert，**显存利用差**（每卡都背 256 expert × 1/4 大小）。
    **EP**：每卡装一部分 experts 完整。优势：显存按 expert 数严格均分。劣势：token routing 跨卡 → AllToAll 通信。
    DeepSeek-V3 推 EP 因为：(a) **expert 多（256）**，TP 时每卡显存被 sparse 权重塞满；(b) **激活稀疏（top-2）**，AllToAll 只传 2/256 的 token；(c) **DeepEP** 把 AllToAll 优化到接近 NVLink 峰值；(d) **EPLB** 解决负载均衡。
-   实战 EP=8 + DeepEP 比 TP=8 吞吐高 30-50%。
+   某些 DeepSeek-V3 workload 中 EP=8 + DeepEP 会明显优于 TP=8；30-50% 只能作为待验证的经验范围，不能视为通用收益。
    </details>
 
 2. **AllToAll 在一层 MoE 里发生几次？分别在哪？**
@@ -270,7 +270,7 @@ sglang:moe_imbalance_ratio                     # 最忙 expert / 平均
    (1) **Dispatch**：每 token 经 router 选 top-k experts，把 token hidden state 发到对应 expert 所在的卡。
    (2) **Combine**：experts 算完输出后，把结果发回 token 原卡，按 router weight 加权求和。
    实现：每 token 产生 k 个目标位置（top-k），dispatch 把每 token 的 hidden 复制 k 份发出去；combine 把 k 个输出合回原位置。
-   DeepEP 把这两步 fuse 进通信 kernel，与 expert 计算 overlap，实测占总时延 ~25%（不 fuse 时 ~50%）。
+   DeepEP 把这两步 fuse 进通信 kernel，并尝试与 expert 计算 overlap；通信占比应以目标模型和 batch 的 profiling 结果为准。
    </details>
 
 3. **Expert 不均衡的工程对策有哪些？**
@@ -281,7 +281,8 @@ sglang:moe_imbalance_ratio                     # 最忙 expert / 平均
    (2) **静态冗余**：`--ep-num-redundant-experts 2` 给最热的几个 expert 提前部署成 2 副本。
    (3) **Router 损失项**：训练时加 load-balance loss 让 router 倾向均匀（这是训练侧的事，推理时已固定）。
    (4) **批内打散**：调度时把同 expert 高频请求分散到不同 batch，避免单次 forward 内 expert 极度倾斜。
-   监控 `moe_imbalance_ratio`（最忙 / 平均），健康 < 2.0，> 3.0 必须干预。
+   监控 `sglang:eplb_balancedness` 与 expert dispatch 的日志/指标；具体阈值按
+   模型和 expert 数量建立基线，不要依赖不存在的 `moe_imbalance_ratio`。
    </details>
 
 4. **DeepEP 比 NCCL AllToAll 快的核心 trick？**
@@ -292,7 +293,7 @@ sglang:moe_imbalance_ratio                     # 最忙 expert / 平均
    (2) **Token sorting**：dispatch 前对要发到同一目标 GPU 的 token 排序合并，把零散小包打成大包，减少 send 次数。
    (3) **Fine-grained pipeline**：dispatch 的 IO 与 expert 计算 overlap——上一 batch 在算时下一 batch 已在搬。
    (4) **避免 padding**：NCCL ncclAllToAll 假设每对 send/recv 同 size，MoE 实际每对 size 不等需要 padding；DeepEP 用 ragged 通信省 padding 字节。
-   实测 DeepEP 比 ncclAllToAll 快 1.5-2×，与 expert 计算重叠后 MoE 层时延降 40%。
+   DeepEP 在部分基准中比 `ncclAllToAll` 更快；与 expert 计算重叠后的收益同样依赖消息分布和硬件，需用目标 workload 实测。
    </details>
 
 5. **跨节点跑 DeepSeek-V3 用 NCCL TCP 还是 RDMA？为什么？**
@@ -301,7 +302,7 @@ sglang:moe_imbalance_ratio                     # 最忙 expert / 平均
 
    **必须 RDMA**（IB 或 RoCE）。
    原因：DeepSeek-V3 跨节点 AllToAll 流量大（每 token 几 KB × top-2 × layer 数 × batch），TCP over Ethernet（10/25 Gbps）撑不住，TPOT 直接秒级。
-   IB 400 Gb/s 让跨节点 AllToAll 跟节点内 NVLink 在一个量级（仍慢 2-3×，但可接受）。
+   高带宽 IB/RoCE 能显著缓解跨节点 AllToAll；实际仍会受拓扑、拥塞和软件栈影响，应以 NCCL/DeepEP 日志和 profiling 验证。
    配置：NCCL 自动识别 IB；`NCCL_IB_HCA` / `NCCL_SOCKET_IFNAME` 指定网卡；启动看日志 "NET/IB: ..." 确认走 IB 而非 socket。
    没有 IB 的环境：DeepSeek-V3 严格说跑不出生产性能；强行跑就用单节点 + EP=8 + 接受装得下的 prompt 长度上限。
    </details>

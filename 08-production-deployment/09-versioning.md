@@ -35,18 +35,10 @@
 
 ### 灰度发布
 
-```yaml
-# 用 router 权重灰度
-spec:
-  args:
-    - --worker-urls
-    - http://sglang-v0_5:30001
-    - http://sglang-v0_6_canary:30001
-    - --worker-weights
-    - "0.95,0.05"     # 5% canary
-```
-
-观察 canary 的 SLO 指标 24 小时，没问题再 10% → 50% → 100%。
+将旧版和新版作为独立 worker pool，通过 Kubernetes Service、Gateway API 或
+`sgl-model-gateway` 的 worker registry 分阶段切流。当前 router CLI 没有可依赖的
+`--worker-weights` 合同；权重灰度应由流量入口完成，并为两个 pool 分别打上
+版本标签以便比较指标。
 
 ### 配置变化
 
@@ -82,16 +74,20 @@ spec:
 ```bash
 # SGLang Engine API（不重启）
 curl -X POST localhost:30000/update_weights_from_disk \
+    -H 'Content-Type: application/json' \
     -d '{"model_path": "/models/qwen-7b-v2"}'
 ```
 
-[`model_runner.py:update_weights_from_disk`](../sglang/python/sglang/srt/model_executor/model_runner.py) 实现。
+[`weight_updater.py:update_weights_from_disk`](../sglang/python/sglang/srt/model_executor/model_runner_components/weight_updater.py) 实现。
 
 ---
 
 ## 4. RL / Online Learning 场景的权重同步
 
-训练侧每 N step 给推理侧一份新权重：
+训练侧每 N step 给推理侧一份新权重。实际请求 schema 由
+`UpdateWeightsFrom*ReqInput` 定义，部署前先查看 `/docs` 或
+[`io_struct.py`](../sglang/python/sglang/srt/managers/io_struct.py)，不要把任意
+tensor JSON 当作通用接口：
 
 ```python
 # 训练侧
@@ -100,19 +96,21 @@ dist.send(weights, dst=inference_rank)
 
 # 推理侧
 curl -X POST localhost:30000/update_weights_from_distributed \
-    -d '{"name": "lm_head.weight", "dtype": "float16", "shape": [...]}'
+    -H 'Content-Type: application/json' \
+    -d '{"names":["lm_head.weight"],"dtypes":["float16"],"shapes":[[32000,4096]],"group_name":"weight_update_group"}'
 ```
 
-或者用 CUDA IPC（最快）：
+或者用 CUDA IPC（适合同机协同，句柄 schema 由服务端生成）：
 
 ```python
 # 训练侧把 tensor 注册为 IPC handle
 handle = tensor.share_memory_().get_handle()
 # 推理侧通过 IPC handle 直接读
-curl -X POST localhost:30000/update_weights_from_ipc -d '{"handle": "..."}'
+curl -X POST localhost:30000/update_weights_from_ipc \
+    -H 'Content-Type: application/json' -d '{"zmq_handles": {"GPU-...":"tcp://..."}}'
 ```
 
-[`model_runner.py:update_weights_from_ipc`](../sglang/python/sglang/srt/model_executor/model_runner.py)。
+[`weight_updater.py:update_weights_from_ipc`](../sglang/python/sglang/srt/model_executor/model_runner_components/weight_updater.py)。
 
 详见 [`srt/weight_sync/`](../sglang/python/sglang/srt/weight_sync/)。
 
@@ -155,17 +153,17 @@ Pre-flight:
 [ ] 监控面板 ready
 
 Phase 1: 5% canary (24 hr)
-[ ] Router weight 5%
+[ ] 流量入口将新版比例设为 5%（Kubernetes/Gateway/router 配置）
 [ ] 监控 canary 副本: TTFT / TPOT / cache hit / abort
 [ ] 业务方观察输出质量
 [ ] Postmortem 候选: 任何异常都记
 
 Phase 2: 50% (24 hr)
-[ ] Router weight 50%
+[ ] 流量入口将新版比例设为 50%
 [ ] 监控总体 SLO 不退化
 
 Phase 3: 100%
-[ ] Router weight 100%
+[ ] 流量入口将新版比例设为 100%
 [ ] 旧版本副本下线
 [ ] 镜像 retention 至少 30 天
 
@@ -180,7 +178,7 @@ Post-release:
 
 任何阶段发现 SLO 退化：
 
-1. 立刻 router weight 切回旧版本。
+1. 立刻在流量入口将比例切回旧版本。
 2. 通知 oncall 监控。
 3. 不立刻删 canary —— 留着诊断。
 4. 写 incident report。
@@ -238,9 +236,17 @@ s3://models/qwen-7b/v1.2/         # bug fix
 
 | SGLang 版本 | 兼容 model | 兼容 client SDK | 兼容 router |
 | --- | --- | --- | --- |
-| 0.4.x | Qwen2.5 / Llama-3.1 | openai>=1.30 | sgl-router>=0.2 |
-| 0.5.x | + DeepSeek-V3 / Qwen3 | openai>=1.45 | sgl-router>=0.3 |
-| 0.6.x | + GPT-OSS | openai>=1.50 | sgl-router>=0.3 |
+| 本教程基线 | `024a7a1031fd7d789076f90e203e3a51b9656cb3`（2026-08-27） | 以 `sglang/python/pyproject.toml` 与 lockfile 为准 | 同一提交下的 `experimental/sgl-router` / `sgl-model-gateway` |
+
+不要把历史 `0.4/0.5/0.6` 小版本号当作能力保证。发布前应锁定 SGLang commit/tag、
+镜像 digest、模型 revision、router/gateway commit，并用实际端点做兼容性测试：
+
+```bash
+python -c 'import sglang; print(sglang.__version__)'
+curl -fsS http://localhost:30000/health
+curl -fsS http://localhost:30000/v1/models
+curl -fsS http://localhost:30000/metrics >/dev/null
+```
 
 每次升级前看这张表。
 
@@ -291,7 +297,7 @@ s3://models/qwen-7b/v1.2/         # bug fix
    (a) **零容量损失**：滚动期间无能力下降。
    (b) **随时回滚**：流量切回老副本秒级生效。
    (c) **AB test**：可以对比两版本的业务指标。
-   (d) **金丝雀**：1% → 50% → 100% 渐进切。
+   (d) **金丝雀**：按流量入口能力选择 1%/5% → 50% → 100% 的渐进切换；这些不是 router CLI 参数。
    代价：双倍 GPU 几小时 - 几天（视验证周期）。对核心业务这个成本完全可接受。
    滚动重启只用于：(a) 资源极紧无法双倍；(b) 测试 / 内部环境。
    </details>
@@ -306,7 +312,7 @@ s3://models/qwen-7b/v1.2/         # bug fix
    (3) **404 端点**：客户端调 `/v1/responses`（新 API），server 没注册路由，404。
    (4) **类型不匹配**：新 SDK 用 typed dataclass 接收响应，server 返回字段缺失导致 pydantic 校验失败。
    解决：
-   - 客户端钉住兼容版本（`openai==1.45.x` 与 SGLang 0.5.x 配套）。
+   - 客户端和服务端一起做 endpoint contract test，并在 lockfile 中固定经过验证的 SDK 版本。
    - 维护兼容性矩阵（[§10](#10-兼容性矩阵)）。
    - 升 SGLang 前先在 staging 用最新客户端跑完整 API 测试。
    </details>
@@ -320,7 +326,7 @@ s3://models/qwen-7b/v1.2/         # bug fix
    (2) **附加测试**：在 canary 上跑特定输入复现问题，不影响生产。
    (3) **变量隔离**：canary 是出问题的版本，停接流量但保留，避免"问题不见了"误判已修复。
    (4) **postmortem 证据**：写报告时引用 canary 当时的状态。
-   做法：rollback 时把 router weight 切回 stable，但 canary Pod 不删；postmortem 完成、根因明确后再删（通常 1-7 天）。
+   做法：rollback 时把流量入口切回 stable，但 canary Pod 不删；postmortem 完成、根因明确后再删（通常 1-7 天）。
    K8s 配 PDB 防止 canary 被自动清理；标 `app.kubernetes.io/role: canary-retained` 让运维知道。
    </details>
 
@@ -332,4 +338,4 @@ s3://models/qwen-7b/v1.2/         # bug fix
 - [`09-advanced-features/`](../09-advanced-features/) — 高级功能进阶。
 - 源码：[`srt/model_executor/model_runner.py`](../sglang/python/sglang/srt/model_executor/model_runner.py) 的 `update_weights_*` 方法、[`srt/weight_sync/`](../sglang/python/sglang/srt/weight_sync/)。
 
-> 上游源码：[`sglang/python/sglang/srt/model_executor/model_runner.py:1598+`](../sglang/python/sglang/srt/model_executor/model_runner.py)。
+> 上游源码：[`sglang/python/sglang/srt/model_executor/model_runner_components/weight_updater.py`](../sglang/python/sglang/srt/model_executor/model_runner_components/weight_updater.py)。

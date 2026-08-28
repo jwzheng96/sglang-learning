@@ -90,57 +90,32 @@ def event_loop(self):
 
 ```python
 def handle_batch_token_id_out(self, batch: BatchTokenIDOutput) -> BatchStrOutput:
-    output_strs = []
-    for i, rid in enumerate(batch.rids):
-        new_tokens = batch.output_ids[i]
-        finished = batch.finished[i]
-
-        status = self.decode_status.get(rid)
-        if status is None:
-            status = DecodeStatus(vid=batch.vids[i], decoded_text="", decode_ids=[], ...)
-            self.decode_status[rid] = status
-
-        # 把新 token 追加
-        status.decode_ids.extend(new_tokens)
-
-        # 增量 decode
-        new_text = self._incremental_decode(status)
-        status.sent_offset += len(new_text)
-        output_strs.append(new_text)
-
-        if finished:
-            # trim stop string
-            new_text = self.trim_matched_stop(new_text, batch.finished_reasons[i], ...)
-            del self.decode_status[rid]
-
+    if is_beam_search_batch(batch):
+        decode_beam_search_output(batch, ...)
+    output_strs = self._decode_batch_token_id_output(batch)
     return BatchStrOutput(
         rids=batch.rids,
         output_strs=output_strs,
-        finished=batch.finished,
+        finished_reasons=batch.finished_reasons,
         ...
     )
 ```
 
-### 5.1 `_incremental_decode` 思路
+### 5.1 `_decode_batch_token_id_output` 的增量思路
 
 ```python
-def _incremental_decode(self, status: DecodeStatus) -> str:
-    # 从上次位置往后 decode
-    raw = self.tokenizer.decode(
-        status.decode_ids[status.surr_offset:],
-        skip_special_tokens=...
-    )
-    # 检查是否末尾有不完整的 multi-byte / surrogate
-    if has_incomplete_utf8(raw):
-        # 退回到上一个完整字符的位置；后面的字节留着下次再补
-        complete_part, leftover_bytes = strip_incomplete(raw)
-        new_text = complete_part[len(status.decoded_text) - status.sent_offset:]
-        status.decoded_text = complete_part
-        return new_text
-    else:
-        new_text = raw[len(status.decoded_text):]
-        status.decoded_text = raw
-        return new_text
+def _decode_batch_token_id_output(self, batch):
+    # 每个请求都保留 surr_offset / read_offset；相同 tokenizer 选项可 grouped batch_decode
+    surr_texts = self._grouped_batch_decode(surr_ids, ...)
+    read_texts = self._grouped_batch_decode(read_ids, ...)
+    for status, surr_text, read_text in zip(statuses, surr_texts, read_texts):
+        new_text = read_text[len(surr_text):]
+        if new_text and not new_text.endswith("�"):
+            status.append_decoded_text(new_text)  # 完整文本才提交 offset
+        else:
+            new_text = find_printable_text(new_text)  # 不完整 UTF-8 下轮重试
+        output_strs.append(new_text)
+    return output_strs
 ```
 
 实际实现更精细（追踪 `surr_offset` / `read_offset` 配合 tokenizer 的 stateful decode），但思路是这样。
@@ -203,7 +178,9 @@ else:
 | pickle recv 自 Scheduler | 0.05 ms |
 
 Detokenize 是 CPU 工作，量级远小于 GPU forward；很少成为瓶颈。
-但在 **大 batch（几百路并行）** 时，串行 decode 几百次也会累计成 ms 级延迟，**这是开 `--disable-tokenizer-batch-decode false`（默认开 batch decode）的原因**。
+但在 **大 batch（几百路并行）** 时，串行 decode 几百次也会累计成 ms 级延迟。batch
+decode 默认启用；只有排查 tokenizer 兼容问题时才传布尔开关
+`--disable-tokenizer-batch-decode`，该 flag 不接受 `false` 参数。
 
 ---
 
@@ -223,12 +200,12 @@ Detokenize 是 CPU 工作，量级远小于 GPU forward；很少成为瓶颈。
 
 | 内容 | 文件:行 |
 | --- | --- |
-| `DecodeStatus` | [`detokenizer_manager.py:65`](../sglang/python/sglang/srt/managers/detokenizer_manager.py) |
-| `DetokenizerManager` 类 | [`detokenizer_manager.py:76`](../sglang/python/sglang/srt/managers/detokenizer_manager.py) |
+| `DecodeStatus` | [`detokenizer_manager.py:75`](../sglang/python/sglang/srt/managers/detokenizer_manager.py) |
+| `DetokenizerManager` 类 | [`detokenizer_manager.py:102`](../sglang/python/sglang/srt/managers/detokenizer_manager.py) |
 | `event_loop` | [`detokenizer_manager.py`](../sglang/python/sglang/srt/managers/detokenizer_manager.py)（搜 `def event_loop`） |
 | `handle_batch_token_id_out` | 同上（搜 `def handle_batch_token_id_out`） |
 | `trim_matched_stop` | 同上 |
-| `run_detokenizer_process` | [`detokenizer_manager.py:426`](../sglang/python/sglang/srt/managers/detokenizer_manager.py) |
+| `run_detokenizer_process` | [`detokenizer_manager.py:537`](../sglang/python/sglang/srt/managers/detokenizer_manager.py) |
 
 ---
 
@@ -249,14 +226,14 @@ Detokenize 是 CPU 工作，量级远小于 GPU forward；很少成为瓶颈。
    <details><summary>答案</summary>
 
    三个问题：(a) **O(n²) 复杂度**：每收到新 token 都 decode 整段，n 个 token 总开销 n² 次 decode；(b) **BPE 边界不齐**：HF tokenizer `decode` 默认 add prefix space，逐步调用会出多余空格；多字节字符（汉字 / emoji）半个 token 解码出来是 invalid byte，可能崩或返回 `?`；(c) **无法做增量 SSE**：流式回写要拿"新出现的字符串差值"，朴素方法每次重新 decode 全文然后 diff，慢且容易丢字。
-   正确做法见 `_incremental_decode` —— 维护 `read_offset` / `sent_offset` 状态，只解码新增片段并处理 surrogate buffer。
+   正确做法见 `_decode_batch_token_id_output`：维护 `surr_offset` / `read_offset` / `sent_offset` 状态，对相同 tokenizer 选项做 grouped batch decode，并让不完整 UTF-8 留到下一轮重试。
    </details>
 
 2. **`DecodeStatus` 的 4 个 offset 分别表示什么？**
 
    <details><summary>答案</summary>
 
-   ([`detokenizer_manager.py:65`](../sglang/python/sglang/srt/managers/detokenizer_manager.py))
+   ([`detokenizer_manager.py:75`](../sglang/python/sglang/srt/managers/detokenizer_manager.py))
    - `read_offset`：tokenizer 已经"读"到第几个 token id（包含 prefix context，用于增量 decode 上下文）；
    - `sent_offset`：已经"发"出去给 TM 的字符串长度；
    - `surr_offset`：surrogate buffer 起始——上次解码出来的尾部不完整字节，下次 prepend 进去再尝试 decode；

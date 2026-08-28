@@ -106,8 +106,7 @@ GQA 模型（如 Llama-3）KV head 数远小于 attention head（如 8 vs 64）�
 ## 5. 在 SGLang 启用
 
 ```bash
-python -m sglang.launch_server \
-    --model-path meta-llama/Llama-3.1-70B-Instruct \
+sglang serve meta-llama/Llama-3.1-70B-Instruct \
     --tp 4
 ```
 
@@ -160,7 +159,8 @@ SGLang 启用：
 ```
 
 PP 引入 "pipeline bubble"（前几个 micro-batch 在 stage 上跑完才能填满），TPOT 增加。
-要配合 `--max-num-batched-tokens` 设大 micro-batch。
+通过 `--chunked-prefill-size` 与 `--max-prefill-tokens` 控制 prefill 工作量上限；PP 下应按
+显存、bubble 和 TTFT/TPOT 实测调节，不能沿用 vLLM 的 `--max-num-batched-tokens`。
 
 详见 [`scheduler_pp_mixin.py`](../sglang/python/sglang/srt/managers/scheduler_pp_mixin.py)。
 
@@ -262,10 +262,10 @@ PP 引入 "pipeline bubble"（前几个 micro-batch 在 stage 上跑完才能填
    - FP8 让单节点 80GB×8 = 640 GB 充裕
    ```bash
    # 节点 1
-   python -m sglang.launch_server --tp 8 --pp 2 --quantization fp8 \
+   sglang serve MODEL_PATH --tp 8 --pp 2 --quantization fp8 \
        --nnodes 2 --node-rank 0 --dist-init-addr <head>:5000
    # 节点 2
-   python -m sglang.launch_server --tp 8 --pp 2 --quantization fp8 \
+   sglang serve MODEL_PATH --tp 8 --pp 2 --quantization fp8 \
        --nnodes 2 --node-rank 1 --dist-init-addr <head>:5000
    ```
    不推荐 TP=16（跨节点 AllReduce 慢）；不推荐 PP=4 TP=4（PP 气泡多）。

@@ -31,8 +31,7 @@ print(state["answer"])
 启动 server 时要用 VLM：
 
 ```bash
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2-VL-7B-Instruct \
+sglang serve Qwen/Qwen2-VL-7B-Instruct \
     --chat-template qwen2-vl
 ```
 
@@ -61,6 +60,17 @@ flowchart LR
 - Model forward 时把 placeholder 替换为 image embedding。
 
 源码：[`srt/multimodal/`](../sglang/python/sglang/srt/multimodal/)、[`srt/managers/multimodal_processor.py`](../sglang/python/sglang/srt/managers/multimodal_processor.py)、[`srt/managers/mm_utils.py`](../sglang/python/sglang/srt/managers/mm_utils.py)。
+
+### 2.1 预处理 worker 自动决策
+
+`BaseMultimodalProcessor` 会按预处理实际执行位置解析 worker 数：CPU 路径默认 2
+个 processor workers；fast image processor 在 scheduler 使用的 GPU 上执行时默认
+1 个，避免多个预处理线程与推理争抢同一设备。显式
+`--mm-processor-worker-num` 覆盖自动值；不支持并发的 processor 会回退到 1。
+
+并发模式不是让多个线程共享同一个 Hugging Face processor。每个 worker 都持有
+独立的 `copy.deepcopy` 副本，克隆失败也会回退到同步处理。源码：
+[`base_processor.py:632`](../sglang/python/sglang/srt/multimodal/processors/base_processor.py)。
 
 ---
 
@@ -172,8 +182,7 @@ video, 8 frames, 720p, Qwen2-VL ≈ 8 × 1024 = 8192 token
 ## 7. 配置启动
 
 ```bash
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2-VL-72B-Instruct \
+sglang serve Qwen/Qwen2-VL-72B-Instruct \
     --chat-template qwen2-vl \
     --tp 4 \
     --max-running-requests 32 \
@@ -288,7 +297,7 @@ VLM + JSON schema 是常见做法（结构化提取图像信息）。
    - 短视频（< 30s）：8 帧足够。
    - 长视频：分段处理（map-reduce），每段 8 帧分别走一次 forward，避免 KV 爆炸。
    - 视频流：用 sliding window，旧帧 KV 主动 evict。
-   监控 `kv_pool_used`：视频请求时常突然冲 90%。
+   监控 `sglang:token_usage` 和 `sglang:kv_used_tokens`：视频请求时常突然冲高。
    </details>
 
 5. **图像编码慢怎么优化？**

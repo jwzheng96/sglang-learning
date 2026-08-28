@@ -17,7 +17,7 @@
 
 - TPOT p99 突增到秒级。
 - 日志大量 "[WARNING] preempt"。
-- `kv_pool_used` 接近 100%。
+- `sglang:token_usage` 接近 1，或 `sglang:kv_used_tokens` 接近 `sglang:max_total_num_tokens`。
 - 部分请求被 abort。
 
 **根因**：
@@ -83,7 +83,7 @@
 **应急**：
 
 1. 降 `--mem-fraction-static` 0.85 → 0.7。
-2. 减 `--cuda-graph-bs`。
+2. 减 `--cuda-graph-bs-decode` 的 capture 档位。
 3. 关掉非必要功能（spec decoding、LoRA）。
 
 **根因修复**：
@@ -99,7 +99,7 @@
 **症状**：
 
 - 客户端大量超时后重试，server QPS 翻倍。
-- waiting_queue_size 指数涨。
+- `sglang:num_queue_reqs` 快速上涨。
 - 形成正反馈雪崩。
 
 **根因**：
@@ -171,7 +171,7 @@
 **根因修复**：
 
 - 模型 ramdisk / NFS prefetch。
-- 减 `--cuda-graph-bs` 个数。
+- 减 `--cuda-graph-bs-decode` 个数。
 - 用预热好的镜像 / snapshot。
 
 ---
@@ -221,7 +221,7 @@
 **应急**：
 
 - 减并发的 adapter 数量。
-- 不用 LoRA 时 `--disable-lora`。
+- 将流量切到未配置 `--lora-paths` 的 base-model 副本；当前没有 `--disable-lora` 热切换 flag。
 
 **根因修复**：
 
@@ -339,11 +339,11 @@ KV pool 装不下急速 evict, 触发抢占级联。
 
    <details><summary>答案</summary>
 
-   (1) **看 `lora_swap_count`**：高频 swap → adapter cache 不够，热 adapter 装不下；调大 `--max-loras-per-batch` 或减并发 adapter 数。
-   (2) **看 `cuda_graph_fallback`**：LoRA 切换打破 graph，fallback 多 → TPOT 涨；考虑分流量到独立 LoRA 副本。
-   (3) **看 `lora_per_request_overhead_ms`**：单请求 LoRA 路径开销；> 5ms 异常，可能 LoRA rank 太大或 kernel 没用 Punica/S-LoRA。
-   (4) **看 `lora_active_count`**：active 太多（> 50）时 cache miss 严重；用 router sticky 按 adapter 路由到同副本。
-   (5) **无 LoRA 对比**：临时 `--disable-lora` 跑同流量，看时延差距；如果 5-15% 是预期；> 30% 是 bug 或配置错。
+   (1) **看 pool**：`sglang:lora_pool_slots_used`、`sglang:lora_pool_slots_total`、`sglang:lora_pool_utilization` 持续接近满载时，减少并发 adapter 或调整容量。
+   (2) **看 graph**：比较 `sglang:cuda_graph_passes_total{mode="decode_cuda_graph"}` 与 `{mode="decode_none"}`；eager 比例上升时再查 LoRA batch 形状和 graph 配置。
+   (3) **做对照**：把同一流量切到不配置 `--lora-paths` 的独立 base-model 副本，按 TTFT/TPOT 和 profiler 计算增量；当前没有内建 `lora_per_request_overhead_ms`。
+   (4) **查事件**：adapter load/evict/swap 需要从日志或业务 adapter 管理层埋点，当前 collector 没有 `lora_swap_count`。
+   (5) **按 adapter 分流**：热点 adapter 尽量固定到同一 worker，减少 pool churn；阈值以目标模型与 LoRA rank 的压测为准。
    </details>
 
 5. **输出质量下降第一时间该做什么？**

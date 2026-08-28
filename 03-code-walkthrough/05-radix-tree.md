@@ -4,7 +4,7 @@
 > **前置阅读：** 上面那篇必读。再看一遍 §2 的 `TreeNode` 字段会有帮助。
 > **耗时：** 50 分钟
 > **学完能：**
-> 1. 在 826 行的 `radix_cache.py` 里定位每个函数的角色；
+> 1. 在 `radix_cache.py` 和 `unified_radix_cache.py` 里定位每个函数的角色；
 > 2. 读懂 `_match_prefix_helper` 递归逻辑；
 > 3. 解释 lock_ref / host_ref_counter 双计数器在什么场景下分别用；
 > 4. 在 evict 时能预测哪个节点会被先淘汰；
@@ -17,11 +17,12 @@
 ```
 mem_cache/
 ├── base_prefix_cache.py        ← 抽象基类
-├── radix_cache.py              ← 我们的主角（826 行）
-├── hiradix_cache.py            ← HiCache 扩展（CPU 镜像）
+├── radix_cache.py              ← 基础 RadixCache 实现
+├── unified_radix_cache.py      ← 生产路径的统一设备/主机缓存
+├── unified_cache/              ← 树核心、组件与 HiCache L3 适配
 ├── chunk_cache.py              ← chunk-only 模式（关闭 radix）
 ├── memory_pool.py              ← KV 物理存储
-├── allocator.py                ← slot 分配
+├── allocator/                  ← slot/page 分配
 ├── evict_policy.py             ← 淘汰策略接口
 ├── cache_init_params.py        ← 初始化参数
 └── cpp_radix_tree/             ← C++ 加速版（可选）
@@ -35,9 +36,10 @@ mem_cache/
 
 | 类 | 行 | 作用 |
 | --- | --- | --- |
-| `RadixKey` | 66 | 复合 key：token ids + extra_key |
-| `TreeNode` | 208 | 树节点 |
-| `RadixCache` | 270 | 主类 |
+| `RadixKey` | 59 | 复合 key：token ids + extra_key |
+| `TreeNode` | 238 | 基础树节点 |
+| `RadixCache` | 303 | 基础实现 |
+| `UnifiedRadixCache` | 148 | 统一缓存 facade，组合 tree/components |
 | `KVCacheEventMixin` | （从其它文件） | 事件通知（HiCache 用） |
 | `BasePrefixCache` | （base_prefix_cache.py） | 抽象基类 |
 
@@ -104,7 +106,7 @@ class TreeNode:
 
 ---
 
-## 5. `RadixCache.__init__`（271+）
+## 5. `RadixCache.__init__`（303+）
 
 ```python
 class RadixCache(KVCacheEventMixin, BasePrefixCache):
@@ -299,20 +301,24 @@ SGLang 实现里：
 
 ---
 
-## 11. HiCache 扩展（hiradix_cache.py）
+## 11. UnifiedRadixCache 与 HiCache L3
 
-继承 `RadixCache`，加：
+当前生产路径不是旧版 `HiRadixCache(RadixCache)` 继承，而是
+`UnifiedRadixCache`（[`unified_radix_cache.py:148`](../sglang/python/sglang/srt/mem_cache/unified_radix_cache.py)）组合统一树核心和多个组件：
 
-- **CPU 镜像**：device evict 时，先把 KV 复制到 CPU 内存（不释放 slot 直到 CPU 复制完成）。
-- **异步 prefetch**：在 match_prefix 命中 CPU 镜像但 device 已 evict 时，触发后台 copy 把 KV 从 CPU 拷回 GPU。
-- **`host_ref_counter`** 的用武之地：CPU 镜像被异步操作引用时禁止释放。
+- 设备侧 full/SWA/Mamba 状态由组件分别管理；树核心负责 prefix 匹配、引用和淘汰顺序。
+- `match_prefix`、`insert`、`evict` 的统一 facade 分别位于
+  `unified_radix_cache.py:496`、`:515`、`:534`。
+- HiCache L3 通过 `HiCacheStorage`/storage attachment 将完整 KV page 持久化到
+  host 或外部存储；命中但设备页不存在时由 prefetch/restore 流程恢复，而不是
+  直接把一个 `host_value` 字段当作全部状态。
 
-效果：
-
-- 显存压力大时 KV "暂存"在 CPU；下次命中可以快速换回 GPU。
-- 单卡 80 GB 显存的 "实际 KV 容量" 提升到 几百 GB（CPU 内存 + GPU 显存）。
-
-源码细节超复杂，本章只点到。详见 [`hiradix_cache.py`](../sglang/python/sglang/srt/mem_cache/hiradix_cache.py)。
+启用层级缓存后，HTTP 控制面可通过 `PUT /hicache/storage-backend` 动态挂载 storage，
+用 `DELETE` 同一路径卸载、`GET` 查询状态；内部 Scheduler 消息仍叫
+`AttachHiCacheStorageReqInput`。旧的 `/attach_hicache_storage` 不是当前 HTTP 路由。
+监控中会出现 `sglang:hicache_host_used_tokens` 与
+`sglang:hicache_host_total_tokens`。详见 [`unified_cache/`](../sglang/python/sglang/srt/mem_cache/unified_cache/)
+和 [`http_server.py`](../sglang/python/sglang/srt/entrypoints/http_server.py)。
 
 ---
 
@@ -320,25 +326,25 @@ SGLang 实现里：
 
 | 内容 | 文件:行 |
 | --- | --- |
-| `RadixKey` | [`radix_cache.py:66`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| `TreeNode` | [`radix_cache.py:208`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| `RadixCache.__init__` | [`radix_cache.py:271`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| `match_prefix` | [`radix_cache.py:361`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| `insert` | [`radix_cache.py:421`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| `evict` | [`radix_cache.py:561`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| `evictable_size` | [`radix_cache.py:626`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
-| HiCache 扩展 | [`hiradix_cache.py`](../sglang/python/sglang/srt/mem_cache/hiradix_cache.py) |
+| `RadixKey` | [`radix_cache.py:59`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `TreeNode` | [`radix_cache.py:238`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `RadixCache.__init__` | [`radix_cache.py:303`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `match_prefix` | [`radix_cache.py:377`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `insert` | [`radix_cache.py:437`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `evict` | [`radix_cache.py:593`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `evictable_size` | [`radix_cache.py:659`](../sglang/python/sglang/srt/mem_cache/radix_cache.py) |
+| `UnifiedRadixCache` | [`unified_radix_cache.py:148`](../sglang/python/sglang/srt/mem_cache/unified_radix_cache.py)、[`unified_cache/`](../sglang/python/sglang/srt/mem_cache/unified_cache/) |
 | C++ 加速 | [`cpp_radix_tree/`](../sglang/python/sglang/srt/mem_cache/cpp_radix_tree/) |
 
 ---
 
 ## 13. 小结
 
-- 826 行的 RadixCache 主要由 3 个操作组成：`match_prefix` / `insert` / `evict`。
+- 基础 `RadixCache` 主要由 `match_prefix` / `insert` / `evict` 组成；生产路径通过 `UnifiedRadixCache` 复用同一组操作语义。
 - `_match_prefix_helper` 用递归 + 就地分裂，KV 物理 slot 不移动只切索引。
 - 双引用计数（lock_ref / host_ref_counter）分别保护 device / host KV。
 - 内部节点无子时也可 evict（被循环捡进队列）。
-- HiCache 是基于 RadixCache 的 CPU 镜像扩展，量级再上一个台阶。
+- HiCache L3 是 storage attachment + restore/prefetch 流程，设备树与 host/storage 生命周期分开管理。
 
 ---
 
@@ -357,17 +363,18 @@ SGLang 实现里：
 
    <details><summary>答案</summary>
 
-   `lock_ref`（device）和 `host_ref_counter`（CPU 镜像）独立的原因：
-   - HiCache 把 KV 异步搬到 CPU 内存做"二级缓存"，搬运是后台线程。device KV 可以已被 evict（lock_ref=0）但 CPU 镜像还在被异步操作引用（host_ref_counter>0），此时不能释放 CPU 内存。
-   - 反过来 device KV 在用（lock_ref>0）但 CPU 镜像没被任何操作引用（host_ref_counter=0）时，CPU 镜像可以先释放给别人。
-   合一就两边互相绑死，灵活性丧失。
+   `lock_ref`（device）和 host/storage 引用独立，是因为 UnifiedRadixCache 的
+   设备页、host 页和 L3 storage 生命周期可以不同。设备页被淘汰时，异步
+   backup/restore 仍可能持有 host/storage 引用；反过来设备页在使用时，host
+   副本可以回收。具体引用由 unified tree/component 与 storage attachment 管理，
+   不能假定所有版本都有一个统一的 `host_value` 字段。
    </details>
 
 3. **一个孤立的内部节点（无子、无 ref）会发生什么？**
 
    <details><summary>答案</summary>
 
-   evict 时它**变成新叶子**被捡进 candidate 队列继续被淘汰。`evict` 实现里循环检查"父节点是否变叶子"（[`radix_cache.py:561`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)），逐层往上回收。
+   evict 时它**变成新叶子**被捡进 candidate 队列继续被淘汰。`evict` 实现里循环检查"父节点是否变叶子"（[`radix_cache.py:593`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)），逐层往上回收。
    极端情况：一连串内部节点都变叶子，从下往上一路 evict 到 root 的直接子节点（root 自己不会被 evict）。
    树最终如果完全空，只剩 root，等价于 RadixCache 初始状态。
    </details>
@@ -376,9 +383,11 @@ SGLang 实现里：
 
    <details><summary>答案</summary>
 
-   `match_prefix` 命中**有 CPU 镜像但 device 已被 evict** 的节点时，触发后台 prefetch：把 host_value 异步拷回 GPU device pool，绑回 TreeNode.value。
-   实现细节：`host_ref_counter += 1` 锁住 CPU 镜像；新分配 device slot；异步 cudaMemcpyHostToDevice；完成后 publish 给 RadixCache。期间该节点对 `match_prefix` 仍可见（命中长度同），但请求实际能跑还得等 prefetch 完成。
-   详见 [`hiradix_cache.py`](../sglang/python/sglang/srt/mem_cache/hiradix_cache.py)。
+   `match_prefix` 命中设备缺页但 host/storage 有副本时，UnifiedRadixCache 会通过
+   HiCache storage attachment 的 restore/prefetch 流程申请设备页并异步回填。请求
+   是否等待恢复由调度器和 cache action 决定；不要直接操作 `TreeNode.host_value`。
+   详见 [`unified_radix_cache.py`](../sglang/python/sglang/srt/mem_cache/unified_radix_cache.py)
+   和 [`unified_cache/`](../sglang/python/sglang/srt/mem_cache/unified_cache/)。
    </details>
 
 5. **多 TP 时 RadixCache 怎么保持视图一致？**
@@ -398,6 +407,6 @@ SGLang 实现里：
 - [`06-attention-backends.md`](06-attention-backends.md) — RadixCache 怎么被 attention kernel 用。
 - [`02-core-concepts/03-cache-aware-scheduling.md`](../02-core-concepts/03-cache-aware-scheduling.md) — Scheduler 怎么用 RadixCache。
 - [`02-core-concepts/05-token-attention.md`](../02-core-concepts/05-token-attention.md) — page=1 的设计选择。
-- 源码：[`radix_cache.py`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)、[`hiradix_cache.py`](../sglang/python/sglang/srt/mem_cache/hiradix_cache.py)。
+- 源码：[`radix_cache.py`](../sglang/python/sglang/srt/mem_cache/radix_cache.py)、[`unified_cache/`](../sglang/python/sglang/srt/mem_cache/unified_cache/)。
 
 > 上游源码：[`sglang/python/sglang/srt/mem_cache/`](../sglang/python/sglang/srt/mem_cache/)。
